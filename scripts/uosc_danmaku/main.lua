@@ -413,7 +413,7 @@ function remove_source_from_history(rm_source)
     end)
 end
 
-function add_source_to_history(add_url, add_source)
+function add_source_to_history(add_url, add_source, replace_other_api_sources)
     local path = mp.get_property("path")
     if not path then return end
 
@@ -431,6 +431,13 @@ function add_source_to_history(add_url, add_source)
     update_json_file(HISTORY_PATH, function(history)
         history[path] = history[path] or {}
         history[path]["sources"] = history[path]["sources"] or {}
+        if replace_other_api_sources and add_source.from == "api_server" then
+            for existing_url, existing_src in pairs(history[path]["sources"]) do
+                if existing_url ~= add_url and type(existing_src) == "table" and existing_src.from == "api_server" then
+                    history[path]["sources"][existing_url] = nil
+                end
+            end
+        end
         history[path]["sources"][add_url] = history[path]["sources"][add_url] or {}
 
         local record = history[path]["sources"][add_url]
@@ -438,6 +445,15 @@ function add_source_to_history(add_url, add_source)
         record.blocked = add_source.blocked or false
         if record.from == "api_server" then
             record.api_server = add_source.api_server or options.api_server
+            if add_source.animeTitle and add_source.animeTitle ~= "" then
+                record.animeTitle = add_source.animeTitle
+            end
+            if add_source.episodeTitle and add_source.episodeTitle ~= "" then
+                record.episodeTitle = add_source.episodeTitle
+            end
+            if add_source.episodeId then
+                record.episodeId = tonumber(add_source.episodeId)
+            end
         else
             record.api_server = nil
         end
@@ -487,6 +503,9 @@ function read_danmaku_source_record(path)
                 delay_segments = delay_segments,
                 from_history = true,
                 api_server = data.api_server,
+                animeTitle = data.animeTitle,
+                episodeTitle = data.episodeTitle,
+                episodeId = data.episodeId,
             }
         end
     else
@@ -762,39 +781,126 @@ function load_danmaku_for_url(path)
     addon_danmaku()
 end
 
+local function pick_saved_file_api_source()
+    local candidates = {}
+    for url, source in pairs(DANMAKU.sources) do
+        if source.from == "api_server" and source.from_history then
+            local ep_id = tonumber(source.episodeId) or tonumber(url:match("/api/v2/comment/(%d+)"))
+            if ep_id then
+                table.insert(candidates, {
+                    url = url,
+                    episodeId = ep_id,
+                    api_server = source.api_server,
+                    animeTitle = source.animeTitle,
+                    episodeTitle = source.episodeTitle,
+                    has_meta = (source.animeTitle ~= nil and source.animeTitle ~= "") or (source.episodeId ~= nil),
+                })
+            end
+        end
+    end
+    if #candidates == 1 then
+        return candidates[1]
+    elseif #candidates > 1 then
+        local with_meta = nil
+        for _, c in ipairs(candidates) do
+            if c.has_meta then
+                if with_meta then return nil end
+                with_meta = c
+            end
+        end
+        return with_meta
+    end
+    return nil
+end
+
 -- 自动加载上次匹配的弹幕
 function auto_load_danmaku(path, dir, filename, number)
+    local function fallback_to_hash(failed_id)
+        msg.info("历史匹配无弹幕 (episodeId=" .. tostring(failed_id) .. ")，回退重新识别")
+        DANMAKU.anime = nil
+        DANMAKU.episode = nil
+        DANMAKU.empty_fallback_episode_id = tonumber(failed_id)
+        show_message("历史匹配无弹幕，尝试重新识别...", 5)
+        get_danmaku_with_hash(filename, path)
+    end
+
+    local history_dir = nil
     if dir ~= nil then
         local history_json = read_file(HISTORY_PATH)
         if history_json ~= nil then
             local history = utils.parse_json(history_json) or {}
-            -- 1.判断父文件名是否存在
-            local history_dir = history[dir]
-            if history_dir ~= nil then
-                --2.如果存在，则获取number和id
-                DANMAKU.anime = history_dir.animeTitle
-                local episode_number = history_dir.episodeTitle and history_dir.episodeTitle:match("%d+")
-                local history_number = history_dir.episodeNumber
-                local history_id = history_dir.episodeId
-                local history_fname = history_dir.fname
-                local history_extra = history_dir.extra
-                local playing_number = nil
+            history_dir = history[dir]
+        end
+    end
 
-                if history_fname then
-                    if filename ~= history_fname then
-                        if number then
-                            playing_number = number
-                        else
-                            history_number, playing_number = get_episode_number(filename, history_fname)
-                        end
+    -- 0. 优先复用当前文件自身保存过的弹幕库记录（避免同目录跨季切换或回看旧集时被目录历史误推算）
+    local saved_file_src = pick_saved_file_api_source()
+    if saved_file_src then
+        local saved_id = saved_file_src.episodeId
+        DANMAKU.anime = saved_file_src.animeTitle
+        DANMAKU.episode = saved_file_src.episodeTitle
+        if (not DANMAKU.anime or DANMAKU.anime == "") and history_dir and history_dir.episodeId then
+            local hist_id_num = tonumber(history_dir.episodeId)
+            if hist_id_num and math.floor(saved_id / 10000) == math.floor(hist_id_num / 10000) then
+                DANMAKU.anime = history_dir.animeTitle
+                local ep_num = saved_id % 10000
+                if ep_num > 0 and ep_num < 9000 then
+                    DANMAKU.episode = string.format("第%d话", ep_num)
+                else
+                    DANMAKU.episode = history_dir.episodeTitle
+                end
+            end
+        end
+        show_message("自动加载上次匹配的弹幕", 3)
+        msg.verbose("自动加载当前文件历史弹幕: " .. tostring(saved_id))
+        set_episode_id(tostring(saved_id), false, {
+            defer_history = true,
+            api_server = saved_file_src.api_server,
+            on_empty = fallback_to_hash,
+        })
+        return
+    end
+
+    if dir ~= nil then
+        if history_dir ~= nil then
+            -- 2. 如果父目录存在历史记录，则按集数差值顺延（带同番剧越界保护与空弹幕自动回退）
+            DANMAKU.anime = history_dir.animeTitle
+            local episode_number = history_dir.episodeTitle and history_dir.episodeTitle:match("%d+")
+            local history_number = history_dir.episodeNumber
+            local history_id = history_dir.episodeId
+            local history_fname = history_dir.fname
+            local history_extra = history_dir.extra
+            local playing_number = nil
+
+            if history_fname then
+                if filename ~= history_fname then
+                    if number then
+                        playing_number = number
                     else
-                        playing_number = history_number
+                        history_number, playing_number = get_episode_number(filename, history_fname)
                     end
                 else
-                    playing_number = get_episode_number(filename)
+                    playing_number = history_number
                 end
-                if playing_number ~= nil then
-                    local x = playing_number - history_number --获取集数差值
+            else
+                playing_number = get_episode_number(filename)
+            end
+            if playing_number ~= nil and history_number ~= nil then
+                local x = playing_number - history_number -- 获取集数差值
+                if history_id then
+                    local hist_id_num = tonumber(history_id)
+                    local tmp_id_num = hist_id_num and (hist_id_num + x) or nil
+                    local base_ep = hist_id_num and (hist_id_num % 10000) or nil
+                    local out_of_range = not hist_id_num or not tmp_id_num
+                        or (base_ep < 9000 and (base_ep + x < 1 or base_ep + x >= 9000))
+                        or (math.floor(tmp_id_num / 10000) ~= math.floor(hist_id_num / 10000))
+                    if out_of_range then
+                        msg.info(("目录历史顺延越界 (%s + %d)，直接走重新识别"):format(tostring(history_id), x))
+                        DANMAKU.anime = nil
+                        DANMAKU.episode = nil
+                        get_danmaku_with_hash(filename, path)
+                        return
+                    end
                     if x == 0 and history_dir.episodeTitle and history_dir.episodeTitle ~= "" then
                         DANMAKU.episode = history_dir.episodeTitle
                     else
@@ -802,18 +908,30 @@ function auto_load_danmaku(path, dir, filename, number)
                     end
                     show_message("自动加载上次匹配的弹幕", 3)
                     msg.verbose("自动加载上次匹配的弹幕")
-                    if history_id then
-                        local tmp_id = tostring(x + history_id)
-                        set_episode_id(tmp_id)
-                    elseif history_extra then
-                        local episodenum = history_extra.episodenum + x
-                        get_details(history_extra.class, history_extra.id, history_extra.site,
-                            history_extra.title, history_extra.year, history_extra.number, episodenum)
+                    set_episode_id(tostring(tmp_id_num), false, {
+                        defer_history = true,
+                        api_server = history_dir.api_server,
+                        on_empty = fallback_to_hash,
+                    })
+                elseif history_extra then
+                    if x == 0 and history_dir.episodeTitle and history_dir.episodeTitle ~= "" then
+                        DANMAKU.episode = history_dir.episodeTitle
+                    else
+                        DANMAKU.episode = episode_number and string.format("第%s话", episode_number + x) or history_dir.episodeTitle
                     end
+                    show_message("自动加载上次匹配的弹幕", 3)
+                    msg.verbose("自动加载上次匹配的弹幕")
+                    local episodenum = history_extra.episodenum + x
+                    get_details(history_extra.class, history_extra.id, history_extra.site,
+                        history_extra.title, history_extra.year, history_extra.number, episodenum)
                 else
+                    DANMAKU.anime = nil
+                    DANMAKU.episode = nil
                     get_danmaku_with_hash(filename, path)
                 end
             else
+                DANMAKU.anime = nil
+                DANMAKU.episode = nil
                 get_danmaku_with_hash(filename, path)
             end
         else

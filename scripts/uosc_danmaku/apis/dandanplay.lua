@@ -21,29 +21,77 @@ local function generateXSignature(url, time, appid, app_accept)
     return base64Hash
 end
 
+local function persist_episode_history(episodeId, api_server, main_url, replace_other_api_sources, from_menu)
+    local existing = DANMAKU.sources[main_url]
+    local record = {
+        from = "api_server",
+        api_server = api_server,
+        blocked = (not from_menu) and (existing and existing.blocked) or false,
+        delay_segments = existing and existing.delay_segments or nil,
+        animeTitle = DANMAKU.anime,
+        episodeTitle = DANMAKU.episode,
+        episodeId = episodeId,
+    }
+    if existing and from_menu then
+        existing.blocked = false
+    end
+    if replace_other_api_sources then
+        for url, source in pairs(DANMAKU.sources) do
+            if url ~= main_url and source.from == "api_server" then
+                DANMAKU.sources[url] = nil
+            end
+        end
+    end
+    add_source_to_history(main_url, record, replace_other_api_sources)
+    if DANMAKU.anime and DANMAKU.anime ~= "" then
+        write_history(episodeId, api_server)
+    end
+end
+
 -- 写入history.json
 -- 读取episodeId获取danmaku
-function set_episode_id(input, from_menu)
+function set_episode_id(input, from_menu, opts)
     from_menu = from_menu or false
+    opts = type(opts) == "table" and opts or {}
+    local episodeId = tonumber(input)
+    if not episodeId then return end
+
+    if not from_menu and DANMAKU.empty_fallback_episode_id == episodeId then
+        DANMAKU.empty_fallback_episode_id = nil
+        show_message("该集弹幕内容为空，结束加载", 3)
+        msg.verbose("回退识别仍命中同一空集，结束加载: " .. tostring(episodeId))
+        return
+    end
+
+    if from_menu then
+        DANMAKU.match_gen = (DANMAKU.match_gen or 0) + 1
+        DANMAKU.empty_fallback_episode_id = nil
+    end
+
+    DANMAKU.fetch_gen = (DANMAKU.fetch_gen or 0) + 1
+    local fetch_gen = DANMAKU.fetch_gen
+
     DANMAKU.source = "dandanplay"
-    local api_server = options.api_server
+    local api_server = opts.api_server or options.api_server
     for url, source in pairs(DANMAKU.sources) do
         if source.from == "api_server" then
             if not source.from_history then
                 DANMAKU.sources[url] = nil
             else
                 DANMAKU.sources[url]["data"] = nil
-                api_server = source.api_server or options.api_server
+                if not opts.api_server and source.api_server then
+                    api_server = source.api_server
+                end
             end
         end
     end
-    local episodeId = tonumber(input)
 
-    local main_url = api_server  .. "/api/v2/comment/" .. episodeId .. "?withRelated=true&chConvert=0"
-    add_source_to_history(main_url, { from = "api_server", api_server = api_server })
-    write_history(episodeId, api_server)
+    local main_url = api_server .. "/api/v2/comment/" .. episodeId .. "?withRelated=true&chConvert=0"
+    if not opts.defer_history then
+        persist_episode_history(episodeId, api_server, main_url, true, from_menu)
+    end
     set_danmaku_button()
-    fetch_danmaku(episodeId, from_menu, api_server)
+    fetch_danmaku(episodeId, from_menu, api_server, opts, fetch_gen)
 end
 
 -- 回退使用额外的弹幕获取方式
@@ -156,7 +204,7 @@ local function normalize_danmaku_response(d)
 end
 
 -- 尝试通过解析文件名匹配剧集
-local function match_episode(animeTitle, bangumiId, episode_num)
+local function match_episode(animeTitle, bangumiId, episode_num, match_gen)
     local url = options.api_server .. "/api/v2/bangumi/" .. bangumiId
     local args = make_danmaku_request_args("GET", url)
 
@@ -164,7 +212,10 @@ local function match_episode(animeTitle, bangumiId, episode_num)
         return
     end
 
+    local playback = DANMAKU
+    local mgen = match_gen or DANMAKU.match_gen or 0
     call_cmd_async(args, function(error, json)
+        if playback ~= DANMAKU or mgen ~= (DANMAKU.match_gen or 0) then return end
         async_running = false
         if error then
             show_message("HTTP 请求失败，打开控制台查看详情", 5)
@@ -219,7 +270,10 @@ function match_anime_by_title(override_title, override_season, override_episode)
 
     if not args then return end
 
+    local playback = DANMAKU
+    local mgen = DANMAKU.match_gen or 0
     call_cmd_async(args, function(error, json)
+        if playback ~= DANMAKU or mgen ~= (DANMAKU.match_gen or 0) then return end
         async_running = false
         if error then
             show_message("HTTP 请求失败，打开控制台查看详情", 5)
@@ -241,7 +295,7 @@ function match_anime_by_title(override_title, override_season, override_episode)
         end
 
         if type_count == 1 then
-            match_episode(animes[1].animeTitle, animes[1].bangumiId, episode_num)
+            match_episode(animes[1].animeTitle, animes[1].bangumiId, episode_num, mgen)
         elseif type_count > 1 and season_num then
             local best_match, best_score = nil, -1
             local target_title = title
@@ -266,13 +320,13 @@ function match_anime_by_title(override_title, override_season, override_episode)
 
             if best_match and best_score >= 0.72 then
                 msg.info(("模糊匹配选中: %s (score=%.2f)"):format(best_match.animeTitle, best_score))
-                match_episode(best_match.animeTitle, best_match.bangumiId, episode_num)
+                match_episode(best_match.animeTitle, best_match.bangumiId, episode_num, mgen)
             elseif animes[1] then
                 msg.info("使用首项候选匹配弹幕: " .. tostring(animes[1].animeTitle))
-                match_episode(animes[1].animeTitle, animes[1].bangumiId, episode_num)
+                match_episode(animes[1].animeTitle, animes[1].bangumiId, episode_num, mgen)
             end
         elseif type_count > 1 then
-            match_episode(animes[1].animeTitle, animes[1].bangumiId, episode_num)
+            match_episode(animes[1].animeTitle, animes[1].bangumiId, episode_num, mgen)
         end
     end)
 end
@@ -333,8 +387,9 @@ local function match_file(file_path, file_name, callback)
     if not args then return end
 
     local playback = DANMAKU
+    local mgen = DANMAKU.match_gen or 0
     call_cmd_async(args, function(error, json)
-        if playback ~= DANMAKU then return end
+        if playback ~= DANMAKU or mgen ~= (DANMAKU.match_gen or 0) then return end
         async_running = false
         if error then
             show_message("HTTP 请求失败，打开控制台查看详情", 5)
@@ -423,9 +478,21 @@ function handle_danmaku_data(query, data, from_menu)
 end
 
 -- 处理获取到的数据
-function handle_fetched_danmaku(data, url, from_menu)
+function handle_fetched_danmaku(data, url, from_menu, episodeId, api_server, opts)
+    opts = type(opts) == "table" and opts or {}
     if data and data["comments"] then
-        if data["count"] == 0 then
+        local count = tonumber(data["count"]) or #data["comments"]
+        if count == 0 or #data["comments"] == 0 then
+            if opts.on_empty then
+                if DANMAKU.sources[url] and DANMAKU.sources[url].from == "api_server" then
+                    if DANMAKU.sources[url].from_history then
+                        remove_source_from_history(url)
+                    end
+                    DANMAKU.sources[url] = nil
+                end
+                opts.on_empty(episodeId)
+                return
+            end
             if DANMAKU.sources[url] == nil then
                 DANMAKU.sources[url] = {from = "api_server"}
             end
@@ -433,9 +500,23 @@ function handle_fetched_danmaku(data, url, from_menu)
             msg.verbose("该集弹幕内容为空，结束加载")
             return
         end
+        if opts.defer_history and episodeId then
+            persist_episode_history(episodeId, api_server or options.api_server, url, true, from_menu)
+        end
+        DANMAKU.empty_fallback_episode_id = nil
         save_danmaku_data(data["comments"], url, "api_server")
         load_danmaku(from_menu)
     else
+        if opts.on_empty then
+            if DANMAKU.sources[url] and DANMAKU.sources[url].from == "api_server" then
+                if DANMAKU.sources[url].from_history then
+                    remove_source_from_history(url)
+                end
+                DANMAKU.sources[url] = nil
+            end
+            opts.on_empty(episodeId)
+            return
+        end
         show_message("无数据", 3)
         msg.info("无数据")
     end
@@ -443,8 +524,9 @@ end
 
 -- 匹配弹幕库 comment, 仅匹配dandan本身弹幕库
 -- 通过danmaku api（url）+id获取弹幕
-function fetch_danmaku(episodeId, from_menu, api_server)
-    local url = (api_server or options.api_server) .. "/api/v2/comment/" .. episodeId .. "?withRelated=true&chConvert=0"
+function fetch_danmaku(episodeId, from_menu, api_server, opts, fetch_gen)
+    local server = api_server or options.api_server
+    local url = server .. "/api/v2/comment/" .. episodeId .. "?withRelated=true&chConvert=0"
     show_message("弹幕加载中...", 30)
     msg.verbose("尝试获取弹幕：" .. url)
     local args = make_danmaku_request_args("GET", url)
@@ -453,8 +535,11 @@ function fetch_danmaku(episodeId, from_menu, api_server)
         return
     end
 
+    local playback = DANMAKU
+    local gen = fetch_gen or DANMAKU.fetch_gen or 0
     fetch_danmaku_data(args, function(data)
-        handle_fetched_danmaku(data, url, from_menu)
+        if playback ~= DANMAKU or gen ~= (DANMAKU.fetch_gen or 0) then return end
+        handle_fetched_danmaku(data, url, from_menu, episodeId, server, opts)
     end)
 end
 

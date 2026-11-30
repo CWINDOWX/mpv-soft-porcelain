@@ -19,7 +19,39 @@ except ImportError:
     fcntl = None
 
 USER_AGENT = "mpv-lazy-bangumi-sync/1.0 (https://github.com/bangumi/api)"
-API_BASE = "https://api.bgm.tv"
+DEFAULT_API_BASE = "https://api.bgm.tv"
+API_BASE = DEFAULT_API_BASE
+
+
+def normalize_api_base(raw):
+    if raw is None:
+        return None
+    s = str(raw).strip().rstrip("/")
+    if not s or any(ch.isspace() for ch in s):
+        return None
+    if not re.match(r"^https?://", s, flags=re.I):
+        s = "https://" + s
+    try:
+        parsed = urllib.parse.urlparse(s)
+    except Exception:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    host = parsed.hostname or ""
+    if not host or ("." not in host and host.lower() != "localhost"):
+        return None
+    # Preserve optional base path prefix without trailing slash, drop query/fragment
+    clean_path = (parsed.path or "").rstrip("/")
+    return f"{parsed.scheme.lower()}://{parsed.netloc}{clean_path}"
+
+
+def load_api_base(cfg_dir):
+    pref = load_json(os.path.join(cfg_dir, "_cache", "bangumi-sync-pref.json"), {})
+    if isinstance(pref, dict):
+        norm = normalize_api_base(pref.get("api_base"))
+        if norm:
+            return norm
+    return DEFAULT_API_BASE
 
 
 def out_json(obj):
@@ -89,8 +121,8 @@ def file_lock(lock_path, timeout=5.0):
         os.close(fd)
 
 
-def api_request(method, path, token=None, body=None, query=None):
-    url = API_BASE + path
+def api_request(method, path, token=None, body=None, query=None, base_url=None, timeout=18):
+    url = (base_url or API_BASE).rstrip("/") + path
     if query:
         url += "?" + urllib.parse.urlencode(query)
     headers = {
@@ -106,7 +138,7 @@ def api_request(method, path, token=None, body=None, query=None):
 
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
     try:
-        with urllib.request.urlopen(req, timeout=18) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             if not raw.strip():
                 return resp.status, {}
@@ -846,15 +878,55 @@ def cmd_mark(cfg_dir, subject_id, ep_num, ep_id_hint=None):
     })
 
 
+def cmd_test(cfg_dir, target_url=None):
+    if target_url is not None and str(target_url).strip() != "":
+        base = normalize_api_base(target_url)
+        if not base:
+            out_json({"ok": False, "error": "地址格式无效，请输入正确的 http(s):// 域名"})
+            return
+    else:
+        base = API_BASE
+
+    t0 = time.monotonic()
+    status, data = api_request("GET", "/v0/subjects/400602", token=None, base_url=base, timeout=12)
+    elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
+    if 200 <= status < 300 and isinstance(data, dict) and data.get("id"):
+        out_json({"ok": True, "url": base, "ms": elapsed_ms, "mode": "v0"})
+        return
+
+    if status == 0 or status >= 500 or status == 404:
+        t1 = time.monotonic()
+        l_status, l_data = api_request("GET", "/subject/400602/ep", token=None, base_url=base, timeout=12)
+        l_ms = max(1, int((time.monotonic() - t1) * 1000))
+        if 200 <= l_status < 300 and isinstance(l_data, dict) and l_data.get("id"):
+            out_json({"ok": True, "url": base, "ms": l_ms, "mode": "legacy"})
+            return
+
+    if 200 <= status < 300:
+        err_msg = "目标地址未返回有效的 Bangumi API 数据"
+    elif status == 0:
+        detail = data.get("message") if isinstance(data, dict) else ""
+        err_msg = f"连接失败：{detail}" if detail else "网络请求失败，请检查网络或代理"
+    else:
+        detail = (data.get("description") or data.get("message")) if isinstance(data, dict) else ""
+        err_msg = detail or f"HTTP {status}"
+    out_json({"ok": False, "url": base, "ms": elapsed_ms, "error": err_msg})
+
+
 def main():
+    global API_BASE
     if len(sys.argv) < 3:
         out_json({"ok": False, "error": "invalid args"})
         return
     cfg_dir = sys.argv[1]
     cmd = sys.argv[2]
+    API_BASE = load_api_base(cfg_dir)
 
     if cmd == "status":
         cmd_status(cfg_dir)
+    elif cmd == "test":
+        target = sys.argv[3] if len(sys.argv) >= 4 else None
+        cmd_test(cfg_dir, target)
     elif cmd == "login" and len(sys.argv) >= 4:
         cmd_login(cfg_dir, sys.argv[3])
     elif cmd == "logout":

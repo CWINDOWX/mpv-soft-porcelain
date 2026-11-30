@@ -13,9 +13,12 @@ local assdraw = require("mp.assdraw")
 local msg = require("mp.msg")
 local options = require("mp.options")
 
+local DEFAULT_API_BASE = "https://api.bgm.tv"
+
 local script_opts = {
     prompt_timeout = 5, -- 片尾自动提示窗口倒计时（秒），0 表示不自动消失
     remaining_sec = 90, -- 片尾剩余多少秒时触发提醒/同步
+    api_base = "",      -- 可选自定义 Bangumi API / 镜像站地址，留空使用官方 https://api.bgm.tv
 }
 options.read_options(script_opts, "bangumi_sync")
 
@@ -44,6 +47,10 @@ local state = {
     remaining_sec = math.max(5, tonumber(script_opts.remaining_sec) or 90),
     prompt_timeout = math.max(0, tonumber(script_opts.prompt_timeout) or 5),
     prompt_timeout_custom = false,
+    api_base = DEFAULT_API_BASE,
+    mirror_status = nil,  -- nil | "testing" | "ok" | "error"
+    mirror_message = nil,
+    mirror_seq = 0,
     current_path = nil,
     subject_id = nil,
     subject_name = nil,
@@ -67,26 +74,73 @@ local state = {
 }
 
 local open_main_menu
+local open_mirror_menu
 local open_end_prompt
 local hide_end_prompt
 local is_end_prompt_open
 
+local function normalize_api_base(raw)
+    if type(raw) ~= "string" then return nil end
+    local s = raw:gsub("^%s+", ""):gsub("%s+$", ""):gsub("/+$", "")
+    if s == "" or s:find("%s") then return nil end
+    if not s:lower():match("^https?://") then
+        s = "https://" .. s
+    end
+    local scheme, rest = s:match("^([Hh][Tt][Tt][Pp][Ss]?)://(.+)$")
+    if not scheme or not rest or rest == "" then return nil end
+    local authority, path = rest:match("^([^/%?#]+)(.*)$")
+    if not authority or authority == "" then return nil end
+    local host = authority:gsub(":%d+$", ""):lower()
+    if host == "" or (not host:find(".", 1, true) and host ~= "localhost") then
+        return nil
+    end
+    local clean_path = (path or ""):gsub("[?#].*$", ""):gsub("/+$", "")
+    return scheme:lower() .. "://" .. authority .. clean_path
+end
+
+local function api_host_label(url, compact)
+    local norm = normalize_api_base(url) or DEFAULT_API_BASE
+    local host = norm:match("^https?://([^/]+)") or norm
+    if norm == DEFAULT_API_BASE then
+        return compact and "官方" or (host .. "（官方）")
+    end
+    if compact and #host > 16 then
+        return host:sub(1, 15) .. "…"
+    end
+    return host
+end
+
 local function load_prefs()
     local f = io.open(PREF_PATH, "rb")
-    if not f then return end
-    local raw = f:read("*a")
-    f:close()
-    local parsed = raw and utils.parse_json(raw)
-    if type(parsed) == "table" then
-        if parsed.mode == "prompt" or parsed.mode == "auto" or parsed.mode == "manual" then
-            state.mode = parsed.mode
+    local has_pref_api = false
+    if f then
+        local raw = f:read("*a")
+        f:close()
+        local parsed = raw and utils.parse_json(raw)
+        if type(parsed) == "table" then
+            if parsed.mode == "prompt" or parsed.mode == "auto" or parsed.mode == "manual" then
+                state.mode = parsed.mode
+            end
+            if tonumber(parsed.remaining_sec) then
+                state.remaining_sec = math.max(5, tonumber(parsed.remaining_sec))
+            end
+            if parsed.prompt_timeout ~= nil and tonumber(parsed.prompt_timeout) then
+                state.prompt_timeout = math.max(0, tonumber(parsed.prompt_timeout))
+                state.prompt_timeout_custom = true
+            end
+            if type(parsed.api_base) == "string" and parsed.api_base ~= "" then
+                local norm = normalize_api_base(parsed.api_base)
+                if norm then
+                    state.api_base = norm
+                    has_pref_api = true
+                end
+            end
         end
-        if tonumber(parsed.remaining_sec) then
-            state.remaining_sec = math.max(5, tonumber(parsed.remaining_sec))
-        end
-        if parsed.prompt_timeout ~= nil and tonumber(parsed.prompt_timeout) then
-            state.prompt_timeout = math.max(0, tonumber(parsed.prompt_timeout))
-            state.prompt_timeout_custom = true
+    end
+    if not has_pref_api and type(script_opts.api_base) == "string" and script_opts.api_base ~= "" then
+        local norm = normalize_api_base(script_opts.api_base)
+        if norm then
+            state.api_base = norm
         end
     end
 end
@@ -96,14 +150,30 @@ local function save_prefs()
     if dir and not utils.file_info(dir) then
         mp.command_native({"subprocess", args = {"cmd", "/c", "mkdir", dir}, playback_only = false})
     end
-    local f = io.open(PREF_PATH, "wb")
-    if not f then return end
-    local payload = { mode = state.mode, remaining_sec = state.remaining_sec }
+    local payload = {
+        mode = state.mode,
+        remaining_sec = state.remaining_sec,
+        api_base = state.api_base,
+    }
     if state.prompt_timeout_custom then
         payload.prompt_timeout = state.prompt_timeout
     end
-    f:write(utils.format_json(payload) or "{}")
-    f:close()
+    local json_str = utils.format_json(payload) or "{}"
+    local tmp_path = PREF_PATH .. ".tmp"
+    local f = io.open(tmp_path, "wb")
+    if f then
+        f:write(json_str)
+        f:close()
+        os.remove(PREF_PATH)
+        if os.rename(tmp_path, PREF_PATH) then
+            return
+        end
+        os.remove(tmp_path)
+    end
+    local fallback = io.open(PREF_PATH, "wb")
+    if not fallback then return end
+    fallback:write(json_str)
+    fallback:close()
 end
 
 local function run_cli(args, cb)
@@ -161,8 +231,12 @@ end
 
 local function refresh_open_bgm_menu()
     local refreshed = false
-    if get_open_menu_type() == "bgm_main_menu" then
+    local cur_type = get_open_menu_type()
+    if cur_type == "bgm_main_menu" then
         open_main_menu("update-menu")
+        refreshed = true
+    elseif cur_type == "bgm_mirror_menu" then
+        open_mirror_menu("update-menu")
         refreshed = true
     end
     if is_end_prompt_open and is_end_prompt_open() then
@@ -1265,6 +1339,13 @@ open_main_menu = function(action)
         value = { "script-message-to", "bangumi_sync", "cycle-prompt-timeout" }
     })
 
+    table.insert(items, {
+        title = "API 镜像站",
+        hint = api_host_label(state.api_base, true),
+        icon = "dns",
+        value = { "script-message-to", "bangumi_sync", "open-mirror-menu" }
+    })
+
     if state.logged_in then
         table.insert(items, {
             title = "退出登录",
@@ -1280,6 +1361,152 @@ open_main_menu = function(action)
         items = items
     }
     mp.commandv("script-message-to", "uosc", action or "open-menu", utils.format_json(menu))
+end
+
+open_mirror_menu = function(action)
+    local is_update = (action == "update-menu")
+    if not is_update then
+        hide_end_prompt(true)
+        if get_open_menu_type() == "bgm_mirror_menu" then
+            mp.commandv("script-message-to", "uosc", "close-menu")
+            return
+        end
+    end
+
+    local is_default = (state.api_base == DEFAULT_API_BASE)
+    local items = {}
+
+    table.insert(items, {
+        title = state.api_base,
+        hint = is_default and "官方默认" or "自定义镜像",
+        icon = "public",
+        selectable = false,
+        muted = true,
+        separator = (state.mirror_status == nil),
+    })
+
+    if state.mirror_status == "testing" then
+        table.insert(items, {
+            title = state.mirror_message or "正在测试连通性…",
+            icon = "spinner",
+            selectable = false,
+            muted = true,
+            separator = true,
+        })
+    elseif state.mirror_status == "ok" then
+        table.insert(items, {
+            title = state.mirror_message or "连接正常",
+            icon = "check_circle",
+            active = true,
+            selectable = false,
+            separator = true,
+        })
+    elseif state.mirror_status == "error" then
+        table.insert(items, {
+            title = state.mirror_message or "连接失败",
+            icon = "error_outline",
+            selectable = false,
+            muted = true,
+            separator = true,
+        })
+    end
+
+    table.insert(items, {
+        title = "从剪贴板设置镜像地址",
+        hint = "粘贴并测速",
+        icon = "content_paste",
+        keep_open = true,
+        value = { "script-message-to", "bangumi_sync", "mirror-from-clipboard" }
+    })
+
+    table.insert(items, {
+        title = "测试当前地址连通性",
+        hint = state.mirror_status == "testing" and "测试中…" or "测速",
+        icon = "network_check",
+        keep_open = true,
+        value = { "script-message-to", "bangumi_sync", "test-mirror" }
+    })
+
+    table.insert(items, {
+        title = "恢复官方默认地址",
+        hint = is_default and "当前已是默认" or "api.bgm.tv",
+        icon = "restart_alt",
+        muted = is_default,
+        keep_open = true,
+        separator = true,
+        value = { "script-message-to", "bangumi_sync", "reset-mirror" }
+    })
+
+    table.insert(items, {
+        title = "返回 Bangumi 面板",
+        icon = "arrow_back",
+        value = { "script-message-to", "bangumi_sync", "open-menu" }
+    })
+
+    local menu = {
+        type = "bgm_mirror_menu",
+        title = "Bangumi API 镜像站",
+        footnote = "直接输入或 Ctrl+V 粘贴镜像地址按 Enter 保存 · 默认官方 api.bgm.tv",
+        search_style = "palette",
+        search_debounce = "submit",
+        on_search = { "script-message-to", "bangumi_sync", "set-mirror-url" },
+        items = items,
+    }
+    mp.commandv("script-message-to", "uosc", action or "open-menu", utils.format_json(menu))
+end
+
+local function test_mirror_connection(prefix_label)
+    state.mirror_seq = state.mirror_seq + 1
+    local seq = state.mirror_seq
+    local target = state.api_base
+    state.mirror_status = "testing"
+    state.mirror_message = (prefix_label or "") .. "正在测试 " .. api_host_label(target) .. " …"
+    if not refresh_open_bgm_menu() then
+        mp.osd_message(state.mirror_message, 2.5)
+    end
+
+    run_cli({ "test", target }, function(res)
+        if seq ~= state.mirror_seq then return end
+        if res.ok then
+            local ms_str = res.ms and (tostring(res.ms) .. " ms") or "OK"
+            local suffix = (res.mode == "legacy") and "（旧版接口）" or ""
+            state.mirror_status = "ok"
+            state.mirror_message = (prefix_label or "") .. "连接正常" .. suffix .. " · " .. ms_str
+        else
+            local err = tostring(res.error or "无法访问"):gsub("[\r\n]+", " ")
+            state.mirror_status = "error"
+            state.mirror_message = "测试失败：" .. err
+        end
+        if not refresh_open_bgm_menu() then
+            mp.osd_message("Bangumi：" .. state.mirror_message, 3.0)
+        end
+    end)
+end
+
+local function apply_mirror_url(raw_url)
+    local norm = normalize_api_base(raw_url)
+    if not norm then
+        state.mirror_status = "error"
+        state.mirror_message = "地址格式无效，请输入正确的 http(s):// 域名"
+        if not refresh_open_bgm_menu() then
+            mp.osd_message(state.mirror_message, 3.0)
+        end
+        return
+    end
+    local changed = (norm ~= state.api_base)
+    state.api_base = norm
+    save_prefs()
+    test_mirror_connection(changed and "已切换，" or "")
+
+    -- Re-trigger match if current video hasn't resolved Bangumi metadata yet
+    if changed and state.current_path and (not state.subject_id or not state.episode_matched) then
+        local dm = mp.get_property_native("user-data/uosc_danmaku/match-info")
+        if type(dm) == "table" and dm.anime and dm.anime ~= "" and dm.path == state.current_path then
+            match_current_file(dm.anime, dm.episode)
+        else
+            match_current_file("", "")
+        end
+    end
 end
 
 -- Script messages
@@ -1299,6 +1526,44 @@ mp.register_script_message("open-end-prompt", function(test_name, test_ep)
 end)
 mp.register_script_message("open-search", function() open_search_menu() end)
 mp.register_script_message("do-search", function(query) execute_search(query) end)
+mp.register_script_message("open-mirror-menu", function() open_mirror_menu("open-menu") end)
+mp.register_script_message("set-mirror-url", function(raw_url)
+    local trimmed = tostring(raw_url or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if trimmed == "" then
+        state.mirror_status = nil
+        state.mirror_message = nil
+        refresh_open_bgm_menu()
+        return
+    end
+    apply_mirror_url(trimmed)
+end)
+mp.register_script_message("mirror-from-clipboard", function()
+    local text = mp.get_property("clipboard/text") or ""
+    text = text:gsub("^%s+", ""):gsub("%s+$", "")
+    if text == "" then
+        state.mirror_status = "error"
+        state.mirror_message = "剪贴板为空，请先复制镜像站地址"
+        if not refresh_open_bgm_menu() then
+            mp.osd_message(state.mirror_message, 2.5)
+        end
+        return
+    end
+    apply_mirror_url(text)
+end)
+mp.register_script_message("test-mirror", function()
+    test_mirror_connection("")
+end)
+mp.register_script_message("reset-mirror", function()
+    if state.api_base == DEFAULT_API_BASE then
+        state.mirror_status = "ok"
+        state.mirror_message = "当前已是官方默认地址"
+        if not refresh_open_bgm_menu() then
+            mp.osd_message(state.mirror_message, 2.0)
+        end
+        return
+    end
+    apply_mirror_url(DEFAULT_API_BASE)
+end)
 
 mp.register_script_message("bind-subject", function(sid, sname)
     state.match_seq = state.match_seq + 1

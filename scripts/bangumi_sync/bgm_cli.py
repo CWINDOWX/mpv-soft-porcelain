@@ -122,7 +122,50 @@ def api_request(method, path, token=None, body=None, query=None):
         return 0, {"message": str(e)}
 
 
-def parse_episode_and_title(filepath, hint_anime=""):
+_CN_SEASON_MAP = {
+    "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+}
+
+
+def extract_season_from_text(text):
+    if not text:
+        return None
+    s = str(text)
+    m = re.search(r"第\s*(\d{1,2})\s*[季期部]", s)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"第\s*([一二三四五六七八九十])\s*[季期部]", s)
+    if m:
+        return _CN_SEASON_MAP.get(m.group(1))
+    m = re.search(r"(?:Season\s*|(?:\bS))(\d{1,2})(?=\b|[^0-9A-Za-z]|$)", s, flags=re.I)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d{1,2})\s*(?:nd|rd|th)\s*Season", s, flags=re.I)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(?:^|\s)(II|III|IV)(?:\s|$)", s)
+    if m:
+        return {"II": 2, "III": 3, "IV": 4}.get(m.group(1))
+    return None
+
+
+def parse_hint_episode(hint_episode):
+    if not hint_episode:
+        return None, ""
+    raw = str(hint_episode).strip()
+    if not raw:
+        return None, ""
+    m = re.match(r"^第\s*(\d+(?:\.5)?)\s*[话集回話](?:[\s:：\-—–·|]*(.*))?$", raw)
+    if m:
+        val = float(m.group(1))
+        ep_num = int(val) if val.is_integer() else val
+        ep_title = (m.group(2) or "").strip()
+        return ep_num, ep_title
+    return None, raw
+
+
+def parse_file_meta(filepath, hint_anime=""):
     base = os.path.splitext(os.path.basename(filepath))[0]
     folder = os.path.basename(os.path.dirname(filepath))
 
@@ -135,6 +178,7 @@ def parse_episode_and_title(filepath, hint_anime=""):
         return re.sub(r"\s+", " ", s).strip(" -_")
 
     season = None
+    has_explicit_season = False
     episode = None
     title = ""
 
@@ -154,6 +198,7 @@ def parse_episode_and_title(filepath, hint_anime=""):
             title = clean(gd.get("t") or "")
             if gd.get("s"):
                 season = int(gd["s"])
+                has_explicit_season = True
             if gd.get("e"):
                 try:
                     episode = float(gd["e"])
@@ -168,10 +213,60 @@ def parse_episode_and_title(filepath, hint_anime=""):
     if (not title or len(title) < 2) and folder:
         title = clean(folder)
 
+    if season is None:
+        inferred = extract_season_from_text(base) or extract_season_from_text(folder)
+        if inferred is not None:
+            season = inferred
+            has_explicit_season = True
+
     if hint_anime and hint_anime.strip():
         title = hint_anime.strip()
+        hint_season = extract_season_from_text(title)
+        if hint_season is not None:
+            season = hint_season
 
+    return title, season, episode, has_explicit_season
+
+
+def parse_episode_and_title(filepath, hint_anime=""):
+    title, season, episode, _ = parse_file_meta(filepath, hint_anime)
     return title, season, episode
+
+
+def search_subjects_legacy(keyword, token=None):
+    encoded = urllib.parse.quote(keyword, safe="")
+    status, data = api_request(
+        "GET",
+        f"/search/subject/{encoded}",
+        token=token,
+        query={"type": 2, "responseGroup": "small", "max_results": 12},
+    )
+    if status == 401 and token:
+        status, data = api_request(
+            "GET",
+            f"/search/subject/{encoded}",
+            token=None,
+            query={"type": 2, "responseGroup": "small", "max_results": 12},
+        )
+    if status < 200 or status >= 300:
+        msg = data.get("description") or data.get("message") if isinstance(data, dict) else ""
+        return None, msg or f"HTTP {status}"
+    raw_list = data.get("list") if isinstance(data, dict) else None
+    items = []
+    for s in raw_list or []:
+        if not isinstance(s, dict) or not s.get("id"):
+            continue
+        eps_val = s.get("eps_count")
+        if eps_val is None:
+            eps_val = s.get("eps")
+        items.append({
+            "id": s.get("id"),
+            "name": s.get("name") or "",
+            "name_cn": s.get("name_cn") or s.get("name") or "",
+            "date": s.get("air_date") or "",
+            "eps": eps_val,
+        })
+    return items, None
 
 
 def search_subjects(keyword, token=None):
@@ -190,6 +285,10 @@ def search_subjects(keyword, token=None):
             body={"keyword": keyword, "filter": {"type": [2]}},
             query={"limit": 12},
         )
+    if status == 0 or status >= 500 or status == 404:
+        legacy_items, legacy_err = search_subjects_legacy(keyword, token=token)
+        if legacy_err is None:
+            return legacy_items, None
     if status < 200 or status >= 300:
         return None, data.get("description") or data.get("message") or f"HTTP {status}"
     items = []
@@ -269,6 +368,7 @@ def cmd_bind_folder(cfg_dir, folder_key, subject_id, subject_name, ep_num=None, 
 
     resolved_ep = None
     resolved_season = None
+    has_explicit_season = False
     if ep_num is not None and str(ep_num).strip() != "":
         try:
             fval = float(str(ep_num).strip())
@@ -276,29 +376,60 @@ def cmd_bind_folder(cfg_dir, folder_key, subject_id, subject_name, ep_num=None, 
         except Exception:
             resolved_ep = None
 
-    if resolved_ep is None and filepath and str(filepath).strip() != "":
+    if filepath and str(filepath).strip() != "":
         try:
-            _, parsed_season, parsed_ep = parse_episode_and_title(filepath, subject_name or "")
-            resolved_ep = parsed_ep
-            resolved_season = parsed_season or 1
+            _, parsed_season, parsed_ep, has_explicit_season = parse_file_meta(filepath, subject_name or "")
+            if resolved_ep is None:
+                resolved_ep = parsed_ep
+            if parsed_season:
+                resolved_season = parsed_season
         except Exception:
             pass
+    if resolved_season is None and resolved_ep is not None:
+        resolved_season = extract_season_from_text(subject_name) or 1
 
     ep_title = ""
+    ep_id = None
+    ep_matched = False
     if resolved_ep is not None:
         try:
             auth = load_json(os.path.join(cfg_dir, "bangumi-auth.json"), {})
-            ep_obj, _ = get_episode_info(cfg_dir, subject_id, resolved_ep, auth.get("token"), allow_cache=True)
-            ep_title = extract_ep_title(ep_obj)
+            ep_obj, _ = get_episode_info(
+                cfg_dir,
+                subject_id,
+                resolved_ep,
+                auth.get("token"),
+                allow_cache=True,
+                has_explicit_season=has_explicit_season,
+            )
+            if ep_obj:
+                ep_matched = True
+                ep_title = extract_ep_title(ep_obj)
+                ep_id = ep_obj.get("id")
+                ep_in_season = normalize_ep_number(ep_obj.get("ep"))
+                if ep_in_season is not None:
+                    resolved_ep = ep_in_season
         except Exception:
             ep_title = ""
 
     out_json({
         "ok": True,
         "episode": resolved_ep,
+        "episode_id": ep_id,
+        "episode_matched": ep_matched,
         "season": resolved_season,
         "episode_title": ep_title,
     })
+
+
+def normalize_ep_number(val):
+    if val is None:
+        return None
+    try:
+        f = float(val)
+        return int(f) if f.is_integer() else f
+    except Exception:
+        return None
 
 
 def extract_ep_title(ep_obj):
@@ -307,17 +438,109 @@ def extract_ep_title(ep_obj):
     return (ep_obj.get("name_cn") or ep_obj.get("name") or "").strip()
 
 
-def find_episode_in_list(episodes, target_ep):
-    sort_match = None
+def find_episode_by_field(episodes, field, target):
+    if target is None:
+        return None
+    try:
+        t = float(target)
+    except Exception:
+        return None
     for ep in episodes or []:
         try:
-            if ep.get("ep") is not None and abs(float(ep["ep"]) - target_ep) < 1e-6:
+            v = ep.get(field)
+            if v is not None and abs(float(v) - t) < 1e-6:
                 return ep
-            if sort_match is None and ep.get("sort") is not None and abs(float(ep["sort"]) - target_ep) < 1e-6:
-                sort_match = ep
         except Exception:
             continue
-    return sort_match
+    return None
+
+
+def find_episode_in_list(episodes, target_ep, has_explicit_season=False, hint_ep_num=None, hint_ep_title="", ep_id_hint=None):
+    eps = episodes or []
+    if not eps:
+        return None
+
+    if ep_id_hint is not None:
+        try:
+            want_id = int(ep_id_hint)
+            for ep in eps:
+                if ep.get("id") is not None and int(ep["id"]) == want_id:
+                    return ep
+        except Exception:
+            pass
+
+    sorts = []
+    for ep in eps:
+        try:
+            if ep.get("sort") is not None and float(ep["sort"]) > 0:
+                sorts.append(float(ep["sort"]))
+        except Exception:
+            continue
+    min_sort = min(sorts) if sorts else 1.0
+    max_sort = max(sorts) if sorts else 0.0
+    is_continuing_sort = min_sort > 1.0
+
+    # 1. Exact episode subtitle match when danmaku provides a non-empty episode title
+    clean_hint_title = (hint_ep_title or "").strip().lower()
+    if clean_hint_title:
+        for ep in eps:
+            n_cn = (ep.get("name_cn") or "").strip().lower()
+            n_orig = (ep.get("name") or "").strip().lower()
+            if clean_hint_title and (clean_hint_title == n_cn or clean_hint_title == n_orig):
+                return ep
+
+    # 2. Check continuing absolute numbering (e.g. [13]-[25] for Season 2 where sort=13..25)
+    file_in_sort_range = False
+    if target_ep is not None and is_continuing_sort:
+        try:
+            ft = float(target_ep)
+            file_in_sort_range = (min_sort - 1e-6) <= ft <= (max_sort + 1e-6)
+        except Exception:
+            file_in_sort_range = False
+
+    by_hint_ep = find_episode_by_field(eps, "ep", hint_ep_num) if hint_ep_num is not None else None
+    by_file_sort = find_episode_by_field(eps, "sort", target_ep) if target_ep is not None else None
+
+    if by_hint_ep is not None and by_file_sort is not None and by_hint_ep.get("id") == by_file_sort.get("id"):
+        return by_hint_ep
+    if not has_explicit_season and file_in_sort_range and by_file_sort is not None:
+        return by_file_sort
+    if by_hint_ep is not None:
+        return by_hint_ep
+
+    # 3. Standard lookup: prefer ep field, fallback to sort field
+    by_ep = find_episode_by_field(eps, "ep", target_ep)
+    if by_ep is not None:
+        return by_ep
+    return by_file_sort
+
+
+def fetch_subject_episodes_legacy(subject_id, token=None):
+    sid = int(subject_id)
+    status, obj = api_request("GET", f"/subject/{sid}/ep", token=token)
+    if status == 401 and token:
+        status, obj = api_request("GET", f"/subject/{sid}/ep", token=None)
+    if status < 200 or status >= 300:
+        if status == 0:
+            return None, False, "网络请求失败"
+        msg = obj.get("description") or obj.get("message") if isinstance(obj, dict) else ""
+        return None, False, msg or f"HTTP {status}"
+    raw_eps = obj.get("eps") if isinstance(obj, dict) else None
+    main_eps = [ep for ep in (raw_eps or []) if isinstance(ep, dict) and ep.get("type") == 0]
+    main_eps.sort(key=lambda e: (float(e.get("sort") or 0), int(e.get("id") or 0)))
+    all_eps = []
+    for idx, ep in enumerate(main_eps, start=1):
+        ep_val = ep.get("ep")
+        if ep_val is None:
+            ep_val = idx
+        all_eps.append({
+            "id": ep.get("id"),
+            "ep": ep_val,
+            "sort": ep.get("sort"),
+            "name_cn": (ep.get("name_cn") or "").strip(),
+            "name": (ep.get("name") or "").strip(),
+        })
+    return all_eps, True, None
 
 
 def fetch_subject_episodes(subject_id, token=None):
@@ -340,6 +563,10 @@ def fetch_subject_episodes(subject_id, token=None):
                 token=None,
                 query={"subject_id": sid, "type": 0, "limit": 100, "offset": offset},
             )
+        if offset == 0 and (status == 0 or status >= 500 or status == 404):
+            legacy_eps, legacy_complete, legacy_err = fetch_subject_episodes_legacy(sid, token=token)
+            if legacy_err is None:
+                return legacy_eps, legacy_complete, None
         if status < 200 or status >= 300:
             if status == 0:
                 return None, False, "网络请求失败"
@@ -362,10 +589,20 @@ def fetch_subject_episodes(subject_id, token=None):
     return all_eps, complete, None
 
 
-def get_episode_info(cfg_dir, subject_id, ep_num, token=None, allow_cache=True):
+def get_episode_info(
+    cfg_dir,
+    subject_id,
+    ep_num,
+    token=None,
+    allow_cache=True,
+    has_explicit_season=False,
+    hint_ep_num=None,
+    hint_ep_title="",
+    ep_id_hint=None,
+):
     try:
         sid = int(subject_id)
-        target_ep = float(ep_num)
+        target_ep = float(ep_num) if ep_num is not None else None
     except Exception:
         return None, "集数格式无效"
 
@@ -378,7 +615,14 @@ def get_episode_info(cfg_dir, subject_id, ep_num, token=None, allow_cache=True):
         entry = cache[sid_key]
         age = now - int(entry.get("ts") or 0)
         is_complete = bool(entry.get("complete", True))
-        found = find_episode_in_list(entry.get("episodes"), target_ep)
+        found = find_episode_in_list(
+            entry.get("episodes"),
+            target_ep,
+            has_explicit_season=has_explicit_season,
+            hint_ep_num=hint_ep_num,
+            hint_ep_title=hint_ep_title,
+            ep_id_hint=ep_id_hint,
+        )
         if found:
             has_title = bool(extract_ep_title(found))
             if (has_title and age < 7 * 86400) or age < 3 * 3600:
@@ -390,7 +634,14 @@ def get_episode_info(cfg_dir, subject_id, ep_num, token=None, allow_cache=True):
     if err is not None:
         # Fallback to stale cache if available when offline
         if sid_key in cache and isinstance(cache[sid_key], dict):
-            stale = find_episode_in_list(cache[sid_key].get("episodes"), target_ep)
+            stale = find_episode_in_list(
+                cache[sid_key].get("episodes"),
+                target_ep,
+                has_explicit_season=has_explicit_season,
+                hint_ep_num=hint_ep_num,
+                hint_ep_title=hint_ep_title,
+                ep_id_hint=ep_id_hint,
+            )
             if stale:
                 return stale, None
         return None, err
@@ -404,7 +655,14 @@ def get_episode_info(cfg_dir, subject_id, ep_num, token=None, allow_cache=True):
     except Exception:
         pass
 
-    return find_episode_in_list(episodes, target_ep), None
+    return find_episode_in_list(
+        episodes,
+        target_ep,
+        has_explicit_season=has_explicit_season,
+        hint_ep_num=hint_ep_num,
+        hint_ep_title=hint_ep_title,
+        ep_id_hint=ep_id_hint,
+    ), None
 
 
 def pick_best_subject(items, season):
@@ -415,11 +673,16 @@ def pick_best_subject(items, season):
     def score(idx, item):
         text = f"{item.get('name_cn') or ''} {item.get('name') or ''}"
         s = 100 - idx * 3
-        eps = int(item.get("eps") or 0)
-        if eps >= 8:
-            s += 12
-        elif eps == 0:
-            s -= 15
+        raw_eps = item.get("eps")
+        if raw_eps is not None:
+            try:
+                eps = int(raw_eps)
+                if eps >= 8:
+                    s += 12
+                elif eps == 0:
+                    s -= 15
+            except Exception:
+                pass
         if spinoff_re.search(text):
             s -= 35
 
@@ -442,26 +705,42 @@ def pick_best_subject(items, season):
     return ranked[0][1]
 
 
-def cmd_match(cfg_dir, filepath, hint_anime=""):
+def cmd_match(cfg_dir, filepath, hint_anime="", hint_episode=""):
     auth = load_json(os.path.join(cfg_dir, "bangumi-auth.json"), {})
     token = auth.get("token")
     folder_key = os.path.normpath(os.path.dirname(filepath)).lower()
     mapping = load_json(os.path.join(cfg_dir, "bangumi-map.json"), {})
 
-    title, season, episode = parse_episode_and_title(filepath, hint_anime)
+    title, season, episode, has_explicit_season = parse_file_meta(filepath, hint_anime)
+    hint_ep_num, hint_ep_title = parse_hint_episode(hint_episode)
 
-    def resolve_title(sid):
-        if not sid or episode is None:
-            return ""
+    def resolve_ep(sid):
+        if not sid or (episode is None and hint_ep_num is None):
+            return episode, None, "", False
         try:
-            ep_obj, _ = get_episode_info(cfg_dir, sid, episode, token, allow_cache=True)
-            return extract_ep_title(ep_obj)
+            ep_obj, _ = get_episode_info(
+                cfg_dir,
+                sid,
+                episode if episode is not None else hint_ep_num,
+                token,
+                allow_cache=True,
+                has_explicit_season=has_explicit_season,
+                hint_ep_num=hint_ep_num,
+                hint_ep_title=hint_ep_title,
+            )
+            if ep_obj:
+                resolved = normalize_ep_number(ep_obj.get("ep"))
+                if resolved is None:
+                    resolved = episode if episode is not None else hint_ep_num
+                return resolved, ep_obj.get("id"), extract_ep_title(ep_obj), True
+            return episode, None, "", False
         except Exception:
-            return ""
+            return episode, None, "", False
 
     if folder_key in mapping:
         saved = mapping[folder_key]
         sid = saved.get("id")
+        res_ep, res_ep_id, res_title, ep_matched = resolve_ep(sid)
         out_json({
             "ok": True,
             "matched": True,
@@ -469,8 +748,10 @@ def cmd_match(cfg_dir, filepath, hint_anime=""):
             "subject_id": sid,
             "subject_name": saved.get("name"),
             "season": season or 1,
-            "episode": episode,
-            "episode_title": resolve_title(sid),
+            "episode": res_ep,
+            "episode_id": res_ep_id,
+            "episode_matched": ep_matched,
+            "episode_title": res_title,
             "query": title,
         })
         return
@@ -495,6 +776,7 @@ def cmd_match(cfg_dir, filepath, hint_anime=""):
 
     best = pick_best_subject(items, season)
     sid = best["id"]
+    res_ep, res_ep_id, res_title, ep_matched = resolve_ep(sid)
     out_json({
         "ok": True,
         "matched": True,
@@ -502,13 +784,15 @@ def cmd_match(cfg_dir, filepath, hint_anime=""):
         "subject_id": sid,
         "subject_name": best["name_cn"] or best["name"],
         "season": season or 1,
-        "episode": episode,
-        "episode_title": resolve_title(sid),
+        "episode": res_ep,
+        "episode_id": res_ep_id,
+        "episode_matched": ep_matched,
+        "episode_title": res_title,
         "query": title,
     })
 
 
-def cmd_mark(cfg_dir, subject_id, ep_num):
+def cmd_mark(cfg_dir, subject_id, ep_num, ep_id_hint=None):
     auth = load_json(os.path.join(cfg_dir, "bangumi-auth.json"), {})
     token = auth.get("token")
     if not token:
@@ -516,10 +800,11 @@ def cmd_mark(cfg_dir, subject_id, ep_num):
         return
 
     sid = int(subject_id)
-    found, err = get_episode_info(cfg_dir, sid, ep_num, token, allow_cache=True)
+    ep_id_clean = int(ep_id_hint) if ep_id_hint is not None and str(ep_id_hint).strip().isdigit() else None
+    found, err = get_episode_info(cfg_dir, sid, ep_num, token, allow_cache=True, ep_id_hint=ep_id_clean)
     if not found and err is None:
         # Refresh cache once in case new episode was added recently
-        found, err = get_episode_info(cfg_dir, sid, ep_num, token, allow_cache=False)
+        found, err = get_episode_info(cfg_dir, sid, ep_num, token, allow_cache=False, ep_id_hint=ep_id_clean)
 
     if err is not None:
         out_json({"ok": False, "error": f"获取剧集失败：{err}"})
@@ -582,9 +867,11 @@ def main():
         cmd_bind_folder(cfg_dir, sys.argv[3], sys.argv[4], sys.argv[5], ep_arg, fp_arg)
     elif cmd == "match" and len(sys.argv) >= 4:
         hint = sys.argv[4] if len(sys.argv) >= 5 else ""
-        cmd_match(cfg_dir, sys.argv[3], hint)
+        hint_ep = sys.argv[5] if len(sys.argv) >= 6 else ""
+        cmd_match(cfg_dir, sys.argv[3], hint, hint_ep)
     elif cmd == "mark" and len(sys.argv) >= 5:
-        cmd_mark(cfg_dir, sys.argv[3], sys.argv[4])
+        ep_id_arg = sys.argv[5] if len(sys.argv) >= 6 else None
+        cmd_mark(cfg_dir, sys.argv[3], sys.argv[4], ep_id_arg)
     else:
         out_json({"ok": False, "error": f"unknown command: {cmd}"})
 

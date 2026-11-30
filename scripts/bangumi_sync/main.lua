@@ -49,7 +49,11 @@ local state = {
     subject_name = nil,
     season = 1,
     episode = nil,
+    episode_id = nil,
     episode_title = nil,
+    episode_matched = false,
+    match_source = nil, -- "search" | "folder_cache" | "manual"
+    last_danmaku_hint = nil,
     synced = false,
     prompted = false,
     busy = false,
@@ -210,7 +214,32 @@ local function refresh_status(cb)
     end)
 end
 
-local function match_current_file(hint_anime)
+local CN_SEASON_MAP = {
+    ["一"] = 1, ["二"] = 2, ["三"] = 3, ["四"] = 4, ["五"] = 5,
+    ["六"] = 6, ["七"] = 7, ["八"] = 8, ["九"] = 9, ["十"] = 10,
+}
+
+local function extract_season_hint(text)
+    if not text or text == "" then return 1 end
+    local s = tostring(text)
+    local num = s:match("第%s*(%d+)%s*[季期部]")
+    if num then return tonumber(num) or 1 end
+    for cn, val in pairs(CN_SEASON_MAP) do
+        if s:find("第" .. cn .. "季", 1, true)
+            or s:find("第" .. cn .. "期", 1, true)
+            or s:find("第" .. cn .. "部", 1, true) then
+            return val
+        end
+    end
+    local lower = s:lower()
+    local en = lower:match("season%s*(%d+)") or lower:match("(%d+)[nrdsth]+%s*season")
+    if en then return tonumber(en) or 1 end
+    if s:match("%sIII$") or s:match("%sIII%s") then return 3 end
+    if s:match("%sII$") or s:match("%sII%s") then return 2 end
+    return 1
+end
+
+local function match_current_file(hint_anime, hint_episode)
     local path = mp.get_property("path")
     if not path or path == "" or path:match("^https?://") then return end
     local duration = mp.get_property_number("duration", 0)
@@ -219,19 +248,26 @@ local function match_current_file(hint_anime)
     state.current_path = path
     state.match_seq = state.match_seq + 1
     local req_seq = state.match_seq
-    run_cli({ "match", path, hint_anime or "" }, function(res)
+    if hint_anime and hint_anime ~= "" then
+        state.last_danmaku_hint = tostring(hint_anime) .. "|" .. tostring(hint_episode or "")
+    end
+    run_cli({ "match", path, hint_anime or "", hint_episode or "" }, function(res)
         if req_seq ~= state.match_seq or state.current_path ~= path then return end
         if res.ok and res.matched then
             state.subject_id = res.subject_id
             state.subject_name = res.subject_name
             state.season = res.season or 1
             state.episode = res.episode
+            state.episode_id = tonumber(res.episode_id)
+            state.episode_matched = res.episode_matched == true
+            state.match_source = res.source or "search"
             local et = tostring(res.episode_title or ""):gsub("^%s+", ""):gsub("%s+$", "")
             state.episode_title = (et ~= "") and et or nil
             publish_match_info()
-            msg.info(string.format("Bangumi 匹配: #%s %s S%sE%s %s",
+            msg.info(string.format("Bangumi 匹配: #%s %s S%sE%s (ep_id=%s) %s",
                 tostring(res.subject_id), tostring(res.subject_name),
-                tostring(state.season), tostring(state.episode), tostring(state.episode_title or "")))
+                tostring(state.season), tostring(state.episode),
+                tostring(state.episode_id or "-"), tostring(state.episode_title or "")))
 
             -- If uosc_danmaku couldn't match an English/Romaji filename on Dandanplay,
             -- feed the resolved official Chinese title + episode so danmaku loads automatically!
@@ -303,7 +339,7 @@ local function mark_current_watched(from_menu)
 
     show_mark_feedback(want_menu, "Bangumi 同步中…")
 
-    run_cli({ "mark", subject_id, episode }, function(res)
+    run_cli({ "mark", subject_id, episode, state.episode_id and tostring(state.episode_id) or "" }, function(res)
         if playback_seq ~= state.playback_seq then return end
         state.busy = false
         if state.subject_id ~= subject_id or state.episode ~= episode then return end
@@ -1269,7 +1305,10 @@ mp.register_script_message("bind-subject", function(sid, sname)
     local bind_seq = state.match_seq
     state.subject_id = tonumber(sid)
     state.subject_name = sname
+    state.episode_id = nil
     state.episode_title = nil
+    state.episode_matched = false
+    state.match_source = "manual"
     state.synced = false
     state.mark_status = nil
     state.mark_error = nil
@@ -1287,12 +1326,16 @@ mp.register_script_message("bind-subject", function(sid, sname)
                     return
                 end
                 local changed_meta = false
-                if state.episode == nil and tonumber(res.episode) then
+                if (state.episode == nil or res.episode_matched) and tonumber(res.episode) then
                     state.episode = tonumber(res.episode)
                     if tonumber(res.season) then
                         state.season = tonumber(res.season)
                     end
                     changed_meta = true
+                end
+                if tonumber(res.episode_id) then
+                    state.episode_id = tonumber(res.episode_id)
+                    state.episode_matched = true
                 end
                 local et = tostring(res.episode_title or ""):gsub("^%s+", ""):gsub("%s+$", "")
                 if et ~= "" then
@@ -1421,7 +1464,11 @@ mp.register_event("file-loaded", function()
     state.subject_name = nil
     state.season = 1
     state.episode = nil
+    state.episode_id = nil
     state.episode_title = nil
+    state.episode_matched = false
+    state.match_source = nil
+    state.last_danmaku_hint = nil
     state.synced = false
     state.prompted = false
     state.mark_status = nil
@@ -1430,7 +1477,12 @@ mp.register_event("file-loaded", function()
     update_uosc_button()
     mp.add_timeout(0.8, function()
         if load_match_seq ~= state.match_seq then return end
-        match_current_file("")
+        local dm = mp.get_property_native("user-data/uosc_danmaku/match-info")
+        if type(dm) == "table" and dm.anime and dm.anime ~= "" and dm.path == state.current_path then
+            match_current_file(dm.anime, dm.episode)
+        else
+            match_current_file("", "")
+        end
     end)
 end)
 
@@ -1440,8 +1492,19 @@ end)
 
 mp.observe_property("user-data/uosc_danmaku/match-info", "native", function(_, info)
     if type(info) == "table" and info.anime and info.anime ~= "" and info.path == state.current_path then
-        if not state.subject_id then
-            match_current_file(info.anime)
+        if state.match_source == "manual" then return end
+        local hint_key = tostring(info.anime) .. "|" .. tostring(info.episode or "")
+        if state.last_danmaku_hint == hint_key then return end
+        local need_rematch = (not state.subject_id)
+        if not need_rematch and state.match_source == "search" then
+            local dm_season = extract_season_hint(info.anime)
+            local bgm_season = extract_season_hint(state.subject_name)
+            if not state.episode_matched or not state.episode_title or dm_season ~= bgm_season then
+                need_rematch = true
+            end
+        end
+        if need_rematch then
+            match_current_file(info.anime, info.episode)
         end
     end
 end)

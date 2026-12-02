@@ -159,10 +159,18 @@ def format_api_error(status, payload):
     return detail or f"HTTP {status}"
 
 
-def _api_request_once(method, url, token=None, body=None, timeout=18):
+def _api_request_once(method, url, token=None, body=None, timeout=18, raw_body=None, content_type=None):
     cur_method = method.upper()
     cur_url = url
-    data_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    if raw_body is not None:
+        data_bytes = raw_body.encode("utf-8") if isinstance(raw_body, str) else bytes(raw_body)
+        req_ctype = content_type
+    elif body is not None:
+        data_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req_ctype = content_type or "application/json"
+    else:
+        data_bytes = None
+        req_ctype = content_type
 
     for _hop in range(4):
         headers = {
@@ -171,8 +179,8 @@ def _api_request_once(method, url, token=None, body=None, timeout=18):
         }
         if token:
             headers["Authorization"] = "Bearer " + token
-        if data_bytes is not None:
-            headers["Content-Type"] = "application/json"
+        if req_ctype:
+            headers["Content-Type"] = req_ctype
 
         req = urllib.request.Request(cur_url, data=data_bytes, headers=headers, method=cur_method)
         try:
@@ -212,6 +220,7 @@ def _api_request_once(method, url, token=None, body=None, timeout=18):
                 if e.code == 303:
                     cur_method = "GET"
                     data_bytes = None
+                    req_ctype = None
                 cur_url = next_url
                 continue
 
@@ -227,14 +236,16 @@ def _api_request_once(method, url, token=None, body=None, timeout=18):
     return 308, {"message": "重定向次数过多，请检查镜像站地址"}
 
 
-def api_request(method, path, token=None, body=None, query=None, base_url=None, timeout=18, retries=0):
+def api_request(method, path, token=None, body=None, query=None, base_url=None, timeout=18, retries=0, raw_body=None, content_type=None):
     url = (base_url or API_BASE).rstrip("/") + path
     if query:
         url += "?" + urllib.parse.urlencode(query)
 
     last_status, last_payload = 0, {"message": "网络请求失败"}
     for attempt in range(max(0, int(retries)) + 1):
-        status, payload = _api_request_once(method, url, token=token, body=body, timeout=timeout)
+        status, payload = _api_request_once(
+            method, url, token=token, body=body, timeout=timeout, raw_body=raw_body, content_type=content_type
+        )
         last_status, last_payload = status, payload
         retryable = status in (0, 429, 502, 503, 504)
         if not retryable or attempt >= retries:
@@ -949,6 +960,16 @@ def cmd_mark(cfg_dir, subject_id, ep_num, ep_id_hint=None):
     user_obj = auth.get("user") if isinstance(auth.get("user"), dict) else {}
     username = str(user_obj.get("username") or "").strip()
 
+    def is_legacy_ok(status, obj):
+        if status < 200 or status >= 300:
+            return False
+        if isinstance(obj, dict) and obj.get("code") is not None:
+            try:
+                return 200 <= int(obj["code"]) < 300
+            except Exception:
+                return False
+        return True
+
     def ensure_watching_collection():
         c_status, c_obj = api_request(
             "POST",
@@ -957,7 +978,42 @@ def cmd_mark(cfg_dir, subject_id, ep_num, ep_id_hint=None):
             body={"type": 3},
             retries=1,
         )
+        if c_status >= 500 or c_status == 404:
+            # Fallback to official legacy collection update endpoint when v0 write throws 500/502
+            l_status, l_obj = api_request(
+                "POST",
+                f"/collection/{sid}/update",
+                token=token,
+                raw_body="status=do",
+                content_type="application/x-www-form-urlencoded",
+                retries=1,
+            )
+            if is_legacy_ok(l_status, l_obj):
+                return 200, l_obj
         return c_status, c_obj
+
+    def mark_episode_v0_or_legacy():
+        st, obj = api_request(
+            "PUT",
+            f"/v0/users/-/collections/-/episodes/{ep_id}",
+            token=token,
+            body={"type": 2},
+            retries=1,
+        )
+        if st >= 500 or st == 404:
+            # Fallback to official legacy episode watched endpoint when v0 write throws 500/502
+            l_status, l_obj = api_request(
+                "POST",
+                f"/ep/{ep_id}/status/watched",
+                token=token,
+                raw_body=b"",
+                retries=1,
+            )
+            if is_legacy_ok(l_status, l_obj):
+                return 200, l_obj
+            if isinstance(l_obj, dict) and l_obj.get("code") == 401:
+                return 401, l_obj
+        return st, obj
 
     # Ensure subject is in user's collection (3 = watching) if not collected yet
     col_checked_ok = False
@@ -981,28 +1037,16 @@ def cmd_mark(cfg_dir, subject_id, ep_num, ep_id_hint=None):
         elif 200 <= col_status < 300:
             col_checked_ok = True
 
-    # Mark episode watched (type=2)
-    m_status, m_obj = api_request(
-        "PUT",
-        f"/v0/users/-/collections/-/episodes/{ep_id}",
-        token=token,
-        body={"type": 2},
-        retries=1,
-    )
+    # Mark episode watched (type=2), with automatic fallback to official legacy endpoint on v0 5xx
+    m_status, m_obj = mark_episode_v0_or_legacy()
 
-    # Recovery path: if PUT returns 400 (subject not in collection yet), add collection and retry PUT once
+    # Recovery path: if PUT returns 400 (subject not in collection yet), add collection and retry once
     if m_status == 400:
         err_text = format_api_error(m_status, m_obj).lower()
         if (not col_checked_ok) or ("collection" in err_text) or ("subject" in err_text):
             post_status, post_obj = ensure_watching_collection()
             if 200 <= post_status < 300:
-                m_status, m_obj = api_request(
-                    "PUT",
-                    f"/v0/users/-/collections/-/episodes/{ep_id}",
-                    token=token,
-                    body={"type": 2},
-                    retries=1,
-                )
+                m_status, m_obj = mark_episode_v0_or_legacy()
             elif post_status in (401, 403, 405):
                 out_json({"ok": False, "error": format_api_error(post_status, post_obj)})
                 return

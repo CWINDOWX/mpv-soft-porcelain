@@ -434,8 +434,13 @@ local function mark_current_watched(from_menu)
         else
             state.mark_status = "error"
             state.mark_error = tostring(res.error or "请求失败"):gsub("[\r\n]+", " ")
-            if not refresh_open_bgm_menu() then
-                mp.osd_message("Bangumi 同步失败：" .. state.mark_error, 3.5)
+            msg.warn(string.format("Bangumi 同步失败 (sid=%s ep=%s ep_id=%s api=%s): %s",
+                tostring(subject_id), tostring(episode), tostring(state.episode_id or "-"),
+                tostring(state.api_base), state.mark_error))
+            local refreshed = refresh_open_bgm_menu()
+            -- Always show OSD reason unless the full Bangumi main menu (which renders state.mark_error) is open
+            if not refreshed or get_open_menu_type() ~= "bgm_main_menu" then
+                mp.osd_message("Bangumi 同步失败：" .. state.mark_error, 4.5)
             end
         end
     end)
@@ -1261,7 +1266,7 @@ open_main_menu = function(action)
     end
     if not action or action == "open-menu" then
         if not state.busy then
-            if state.mark_status == "success" or state.mark_status == "error" then
+            if state.mark_status == "success" then
                 state.mark_status = nil
                 state.mark_error = nil
             end
@@ -1469,16 +1474,17 @@ local function test_mirror_connection(prefix_label)
         if seq ~= state.mirror_seq then return end
         if res.ok then
             local ms_str = res.ms and (tostring(res.ms) .. " ms") or "OK"
-            local suffix = (res.mode == "legacy") and "（旧版接口）" or ""
+            local cap = res.auth_ok and "（读写与登录正常）" or "（支持读写同步）"
             state.mirror_status = "ok"
-            state.mirror_message = (prefix_label or "") .. "连接正常" .. suffix .. " · " .. ms_str
+            state.mirror_message = (prefix_label or "") .. "连接正常" .. cap .. " · " .. ms_str
         else
             local err = tostring(res.error or "无法访问"):gsub("[\r\n]+", " ")
             state.mirror_status = "error"
-            state.mirror_message = "测试失败：" .. err
+            state.mirror_message = err
+            msg.warn("Bangumi 镜像测试失败 (" .. tostring(target) .. "): " .. err)
         end
         if not refresh_open_bgm_menu() then
-            mp.osd_message("Bangumi：" .. state.mirror_message, 3.0)
+            mp.osd_message("Bangumi：" .. state.mirror_message, 3.5)
         end
     end)
 end

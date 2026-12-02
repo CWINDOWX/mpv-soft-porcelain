@@ -121,37 +121,126 @@ def file_lock(lock_path, timeout=5.0):
         os.close(fd)
 
 
-def api_request(method, path, token=None, body=None, query=None, base_url=None, timeout=18):
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def format_api_error(status, payload):
+    detail = ""
+    if isinstance(payload, dict):
+        detail = str(payload.get("description") or payload.get("message") or "").strip()
+    elif isinstance(payload, str):
+        detail = payload.strip()
+    detail = re.sub(r"[\r\n]+", " ", detail)
+    if len(detail) > 140:
+        detail = detail[:139] + "…"
+
+    if status == 0:
+        low = detail.lower()
+        if "timed out" in low or "timeout" in low:
+            return "网络请求超时，请检查网络、代理或切换镜像站"
+        if "ssl" in low or "certificate" in low:
+            return f"TLS/证书校验失败：{detail}" if detail else "TLS/证书校验失败"
+        if "getaddrinfo" in low or "name or service not known" in low:
+            return "无法解析服务器域名，请检查网络或镜像地址"
+        return f"网络连接失败：{detail}" if detail else "网络请求失败，请检查网络或代理"
+    if status == 401:
+        return "Token 无效或已过期，请重新登录"
+    if status == 405:
+        return "当前镜像站不支持写入同步（HTTP 405 Method Not Allowed）"
+    if status == 403:
+        return f"访问被拒绝（HTTP 403：{detail}）" if detail else "访问被拒绝（HTTP 403，可能被镜像站或防火墙拦截）"
+    if status in (301, 302, 303, 307, 308):
+        return detail or f"服务器返回重定向（HTTP {status}），请填写最终镜像地址"
+    return detail or f"HTTP {status}"
+
+
+def _api_request_once(method, url, token=None, body=None, timeout=18):
+    cur_method = method.upper()
+    cur_url = url
+    data_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+
+    for _hop in range(4):
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        }
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        if data_bytes is not None:
+            headers["Content-Type"] = "application/json"
+
+        req = urllib.request.Request(cur_url, data=data_bytes, headers=headers, method=cur_method)
+        try:
+            with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                if not raw.strip():
+                    return resp.status, {}
+                try:
+                    return resp.status, json.loads(raw)
+                except Exception:
+                    return resp.status, {"message": raw[:200]}
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                loc = e.headers.get("Location") if e.headers else None
+                try:
+                    e.read()
+                except Exception:
+                    pass
+                if not loc:
+                    return e.code, {"message": f"重定向缺少目标地址 (HTTP {e.code})"}
+                next_url = urllib.parse.urljoin(cur_url, loc)
+                p_cur = urllib.parse.urlparse(cur_url)
+                p_next = urllib.parse.urlparse(next_url)
+                same_host = (p_cur.hostname or "").lower() == (p_next.hostname or "").lower()
+                downgraded = p_cur.scheme.lower() == "https" and p_next.scheme.lower() == "http"
+                if token and (not same_host or downgraded):
+                    target_host = p_next.netloc or next_url
+                    return e.code, {
+                        "message": f"目标重定向至 {target_host}，已中止以保护登录凭据；请直接填写最终地址"
+                    }
+                if cur_method not in ("GET", "HEAD") and not same_host:
+                    target_host = p_next.netloc or next_url
+                    return e.code, {
+                        "message": f"写请求被重定向至其他域名 ({target_host})，请直接填写最终镜像地址"
+                    }
+                # Preserve PUT/POST method & body for 307/308 or same-host http->https upgrade
+                if e.code == 303:
+                    cur_method = "GET"
+                    data_bytes = None
+                cur_url = next_url
+                continue
+
+            raw = e.read().decode("utf-8", errors="replace")
+            try:
+                payload = json.loads(raw) if raw.strip() else {}
+            except Exception:
+                payload = {"message": raw[:200]}
+            return e.code, payload
+        except Exception as e:
+            return 0, {"message": str(e)}
+
+    return 308, {"message": "重定向次数过多，请检查镜像站地址"}
+
+
+def api_request(method, path, token=None, body=None, query=None, base_url=None, timeout=18, retries=0):
     url = (base_url or API_BASE).rstrip("/") + path
     if query:
         url += "?" + urllib.parse.urlencode(query)
-    headers = {
-        "Accept": "application/json",
-        "User-Agent": USER_AGENT,
-    }
-    if token:
-        headers["Authorization"] = "Bearer " + token
-    data_bytes = None
-    if body is not None:
-        data_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        headers["Content-Type"] = "application/json"
 
-    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            if not raw.strip():
-                return resp.status, {}
-            return resp.status, json.loads(raw)
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
-        try:
-            payload = json.loads(raw) if raw.strip() else {}
-        except Exception:
-            payload = {"message": raw[:200]}
-        return e.code, payload
-    except Exception as e:
-        return 0, {"message": str(e)}
+    last_status, last_payload = 0, {"message": "网络请求失败"}
+    for attempt in range(max(0, int(retries)) + 1):
+        status, payload = _api_request_once(method, url, token=token, body=body, timeout=timeout)
+        last_status, last_payload = status, payload
+        retryable = status in (0, 429, 502, 503, 504)
+        if not retryable or attempt >= retries:
+            return status, payload
+        time.sleep(0.6 * (attempt + 1))
+    return last_status, last_payload
 
 
 _CN_SEASON_MAP = {
@@ -354,12 +443,9 @@ def cmd_login(cfg_dir, token):
     if not token:
         out_json({"ok": False, "error": "Access Token 不能为空"})
         return
-    status, user = api_request("GET", "/v0/me", token=token)
+    status, user = api_request("GET", "/v0/me", token=token, retries=1)
     if status < 200 or status >= 300 or not isinstance(user, dict) or not user.get("username"):
-        msg = (user.get("description") or user.get("message")) if isinstance(user, dict) else ""
-        if status == 401:
-            msg = "Token 无效或已过期，请重新生成"
-        out_json({"ok": False, "error": msg or f"登录验证失败 (HTTP {status})"})
+        out_json({"ok": False, "error": format_api_error(status, user)})
         return
     save_json(os.path.join(cfg_dir, "bangumi-auth.json"), {"token": token, "user": user})
     out_json({
@@ -826,13 +912,26 @@ def cmd_match(cfg_dir, filepath, hint_anime="", hint_episode=""):
 
 def cmd_mark(cfg_dir, subject_id, ep_num, ep_id_hint=None):
     auth = load_json(os.path.join(cfg_dir, "bangumi-auth.json"), {})
-    token = auth.get("token")
+    token = (auth.get("token") or "").strip() if isinstance(auth, dict) else ""
     if not token:
         out_json({"ok": False, "error": "请先登录 Bangumi"})
         return
 
-    sid = int(subject_id)
-    ep_id_clean = int(ep_id_hint) if ep_id_hint is not None and str(ep_id_hint).strip().isdigit() else None
+    try:
+        sid = int(float(str(subject_id).strip()))
+    except Exception:
+        out_json({"ok": False, "error": "番剧 ID 无效"})
+        return
+
+    ep_id_clean = None
+    if ep_id_hint is not None and str(ep_id_hint).strip() != "":
+        try:
+            ep_f = float(str(ep_id_hint).strip())
+            if ep_f > 0 and ep_f.is_integer():
+                ep_id_clean = int(ep_f)
+        except Exception:
+            ep_id_clean = None
+
     found, err = get_episode_info(cfg_dir, sid, ep_num, token, allow_cache=True, ep_id_hint=ep_id_clean)
     if not found and err is None:
         # Refresh cache once in case new episode was added recently
@@ -842,16 +941,45 @@ def cmd_mark(cfg_dir, subject_id, ep_num, ep_id_hint=None):
         out_json({"ok": False, "error": f"获取剧集失败：{err}"})
         return
     if not found or not found.get("id"):
-        out_json({"ok": False, "error": f"未找到第 {ep_num} 话"})
+        out_json({"ok": False, "error": f"未在 Bangumi 找到第 {ep_num} 话"})
         return
 
-    ep_id = found["id"]
+    ep_id = int(found["id"])
     ep_title = extract_ep_title(found)
+    user_obj = auth.get("user") if isinstance(auth.get("user"), dict) else {}
+    username = str(user_obj.get("username") or "").strip()
+
+    def ensure_watching_collection():
+        c_status, c_obj = api_request(
+            "POST",
+            f"/v0/users/-/collections/{sid}",
+            token=token,
+            body={"type": 3},
+            retries=1,
+        )
+        return c_status, c_obj
 
     # Ensure subject is in user's collection (3 = watching) if not collected yet
-    col_status, _ = api_request("GET", f"/v0/users/{auth['user']['username']}/collections/{sid}", token=token)
-    if col_status == 404:
-        api_request("POST", f"/v0/users/-/collections/{sid}", token=token, body={"type": 3})
+    col_checked_ok = False
+    if username:
+        encoded_user = urllib.parse.quote(username, safe="")
+        col_status, col_obj = api_request(
+            "GET",
+            f"/v0/users/{encoded_user}/collections/{sid}",
+            token=token,
+            retries=1,
+        )
+        if col_status == 401:
+            out_json({"ok": False, "error": format_api_error(col_status, col_obj)})
+            return
+        if col_status == 404:
+            post_status, post_obj = ensure_watching_collection()
+            if post_status in (401, 403, 405, 301, 302, 307, 308):
+                out_json({"ok": False, "error": format_api_error(post_status, post_obj)})
+                return
+            col_checked_ok = 200 <= post_status < 300
+        elif 200 <= col_status < 300:
+            col_checked_ok = True
 
     # Mark episode watched (type=2)
     m_status, m_obj = api_request(
@@ -859,15 +987,28 @@ def cmd_mark(cfg_dir, subject_id, ep_num, ep_id_hint=None):
         f"/v0/users/-/collections/-/episodes/{ep_id}",
         token=token,
         body={"type": 2},
+        retries=1,
     )
+
+    # Recovery path: if PUT returns 400 (subject not in collection yet), add collection and retry PUT once
+    if m_status == 400:
+        err_text = format_api_error(m_status, m_obj).lower()
+        if (not col_checked_ok) or ("collection" in err_text) or ("subject" in err_text):
+            post_status, post_obj = ensure_watching_collection()
+            if 200 <= post_status < 300:
+                m_status, m_obj = api_request(
+                    "PUT",
+                    f"/v0/users/-/collections/-/episodes/{ep_id}",
+                    token=token,
+                    body={"type": 2},
+                    retries=1,
+                )
+            elif post_status in (401, 403, 405):
+                out_json({"ok": False, "error": format_api_error(post_status, post_obj)})
+                return
+
     if m_status < 200 or m_status >= 300:
-        if m_status == 0:
-            msg = "网络请求失败"
-        elif m_status == 401:
-            msg = "Token 已失效，请重新登录"
-        else:
-            msg = m_obj.get("description") or m_obj.get("message") or f"HTTP {m_status}"
-        out_json({"ok": False, "error": msg})
+        out_json({"ok": False, "error": format_api_error(m_status, m_obj)})
         return
 
     out_json({
@@ -887,30 +1028,100 @@ def cmd_test(cfg_dir, target_url=None):
     else:
         base = API_BASE
 
+    auth = load_json(os.path.join(cfg_dir, "bangumi-auth.json"), {})
+    token = (auth.get("token") or "").strip() if isinstance(auth, dict) else ""
+
     t0 = time.monotonic()
-    status, data = api_request("GET", "/v0/subjects/400602", token=None, base_url=base, timeout=12)
+    status, data = api_request("GET", "/v0/subjects/400602", token=None, base_url=base, timeout=12, retries=0)
     elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
-    if 200 <= status < 300 and isinstance(data, dict) and data.get("id"):
-        out_json({"ok": True, "url": base, "ms": elapsed_ms, "mode": "v0"})
+
+    if not (200 <= status < 300 and isinstance(data, dict) and data.get("id")):
+        if status == 0 or status >= 500 or status == 404:
+            t1 = time.monotonic()
+            l_status, l_data = api_request("GET", "/subject/400602/ep", token=None, base_url=base, timeout=12, retries=0)
+            l_ms = max(1, int((time.monotonic() - t1) * 1000))
+            if 200 <= l_status < 300 and isinstance(l_data, dict) and l_data.get("id"):
+                out_json({
+                    "ok": False,
+                    "url": base,
+                    "ms": l_ms,
+                    "mode": "legacy",
+                    "write_ok": False,
+                    "error": f"仅旧版只读接口可用（v0 返回 {format_api_error(status, data)}），当前无法写入同步",
+                })
+                return
+
+        if 200 <= status < 300:
+            err_msg = "目标地址未返回有效的 Bangumi API 数据"
+        else:
+            err_msg = format_api_error(status, data)
+        out_json({"ok": False, "url": base, "ms": elapsed_ms, "error": err_msg})
         return
 
-    if status == 0 or status >= 500 or status == 404:
-        t1 = time.monotonic()
-        l_status, l_data = api_request("GET", "/subject/400602/ep", token=None, base_url=base, timeout=12)
-        l_ms = max(1, int((time.monotonic() - t1) * 1000))
-        if 200 <= l_status < 300 and isinstance(l_data, dict) and l_data.get("id"):
-            out_json({"ok": True, "url": base, "ms": l_ms, "mode": "legacy"})
+    # 2. If logged in, verify Authorization forwarding & token validity via /v0/me
+    if token:
+        me_status, me_data = api_request("GET", "/v0/me", token=token, base_url=base, timeout=12, retries=0)
+        if me_status == 401:
+            out_json({
+                "ok": False,
+                "url": base,
+                "ms": elapsed_ms,
+                "error": "只读接口正常，但 Token 无效或被镜像站剥离（HTTP 401）",
+            })
+            return
+        if me_status < 200 or me_status >= 300 or not isinstance(me_data, dict) or not me_data.get("username"):
+            out_json({
+                "ok": False,
+                "url": base,
+                "ms": elapsed_ms,
+                "error": f"只读接口正常，但登录态检测失败（{format_api_error(me_status, me_data)}）",
+            })
             return
 
-    if 200 <= status < 300:
-        err_msg = "目标地址未返回有效的 Bangumi API 数据"
-    elif status == 0:
-        detail = data.get("message") if isinstance(data, dict) else ""
-        err_msg = f"连接失败：{detail}" if detail else "网络请求失败，请检查网络或代理"
+    # 3. Zero-mutation write-path probe on non-existent episode_id=0:
+    #    - With token: Bangumi validates ID and returns 400 (or 404) -> proves PUT + JSON + Auth work!
+    #    - Without token: Bangumi returns 401 JSON -> proves PUT is forwarded rather than blocked (405/403).
+    w_status, w_data = api_request(
+        "PUT",
+        "/v0/users/-/collections/-/episodes/0",
+        token=token or None,
+        body={"type": 2},
+        base_url=base,
+        timeout=12,
+        retries=0,
+    )
+    if token:
+        write_ok = w_status in (400, 404)
     else:
-        detail = (data.get("description") or data.get("message")) if isinstance(data, dict) else ""
-        err_msg = detail or f"HTTP {status}"
-    out_json({"ok": False, "url": base, "ms": elapsed_ms, "error": err_msg})
+        write_ok = w_status in (400, 401, 404)
+
+    if not write_ok:
+        if w_status == 405:
+            w_err = "只读接口正常，但该站点禁止 PUT 写入，无法同步进度（HTTP 405）"
+        elif w_status == 401 and token:
+            w_err = "只读接口正常，但写入接口鉴权失败（HTTP 401）"
+        elif w_status == 403:
+            w_err = "只读接口正常，但写入请求被拒绝（HTTP 403）"
+        else:
+            w_err = f"只读接口正常，但写入同步接口异常（{format_api_error(w_status, w_data)}）"
+        out_json({
+            "ok": False,
+            "url": base,
+            "ms": elapsed_ms,
+            "mode": "v0",
+            "write_ok": False,
+            "error": w_err,
+        })
+        return
+
+    out_json({
+        "ok": True,
+        "url": base,
+        "ms": elapsed_ms,
+        "mode": "v0",
+        "write_ok": True,
+        "auth_ok": bool(token),
+    })
 
 
 def main():

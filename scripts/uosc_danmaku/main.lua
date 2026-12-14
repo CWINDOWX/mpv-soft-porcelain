@@ -432,8 +432,12 @@ function add_source_to_history(add_url, add_source, replace_other_api_sources)
         history[path] = history[path] or {}
         history[path]["sources"] = history[path]["sources"] or {}
         if replace_other_api_sources and add_source.from == "api_server" then
+            local target_srv = add_source.api_server or options.api_server
             for existing_url, existing_src in pairs(history[path]["sources"]) do
-                if existing_url ~= add_url and type(existing_src) == "table" and existing_src.from == "api_server" then
+                if existing_url ~= add_url
+                    and type(existing_src) == "table"
+                    and existing_src.from == "api_server"
+                    and is_same_api_server(existing_src.api_server, target_srv) then
                     history[path]["sources"][existing_url] = nil
                 end
             end
@@ -497,16 +501,20 @@ function read_danmaku_source_record(path)
                 delay_segments = nil
             end
 
-            DANMAKU.sources[source] = {
-                from = from,
-                blocked = blocked,
-                delay_segments = delay_segments,
-                from_history = true,
-                api_server = data.api_server,
-                animeTitle = data.animeTitle,
-                episodeTitle = data.episodeTitle,
-                episodeId = data.episodeId,
-            }
+            if from ~= "api_server" or is_same_api_server(data.api_server, options.api_server) then
+                local existing_data = DANMAKU.sources[source] and DANMAKU.sources[source].data or nil
+                DANMAKU.sources[source] = {
+                    from = from,
+                    blocked = blocked,
+                    delay_segments = delay_segments,
+                    from_history = true,
+                    data = existing_data,
+                    api_server = data.api_server,
+                    animeTitle = data.animeTitle,
+                    episodeTitle = data.episodeTitle,
+                    episodeId = data.episodeId,
+                }
+            end
         end
     else
         for _, raw in ipairs(sources) do
@@ -784,13 +792,13 @@ end
 local function pick_saved_file_api_source()
     local candidates = {}
     for url, source in pairs(DANMAKU.sources) do
-        if source.from == "api_server" and source.from_history then
+        if source.from == "api_server" and source.from_history and is_same_api_server(source.api_server, options.api_server) then
             local ep_id = tonumber(source.episodeId) or tonumber(url:match("/api/v2/comment/(%d+)"))
             if ep_id then
                 table.insert(candidates, {
                     url = url,
                     episodeId = ep_id,
-                    api_server = source.api_server,
+                    api_server = normalize_api_server_url(source.api_server) or options.api_server,
                     animeTitle = source.animeTitle,
                     episodeTitle = source.episodeTitle,
                     has_meta = (source.animeTitle ~= nil and source.animeTitle ~= "") or (source.episodeId ~= nil),
@@ -863,6 +871,13 @@ function auto_load_danmaku(path, dir, filename, number)
 
     if dir ~= nil then
         if history_dir ~= nil then
+            if history_dir.episodeId and not is_same_api_server(history_dir.api_server, options.api_server) then
+                msg.info("当前弹幕 API 源与目录历史源不同，跳过旧目录推算并重新识别")
+                DANMAKU.anime = nil
+                DANMAKU.episode = nil
+                get_danmaku_with_hash(filename, path)
+                return
+            end
             -- 2. 如果父目录存在历史记录，则按集数差值顺延（带同番剧越界保护与空弹幕自动回退）
             DANMAKU.anime = history_dir.animeTitle
             local episode_number = history_dir.episodeTitle and history_dir.episodeTitle:match("%d+")
@@ -938,6 +953,61 @@ function auto_load_danmaku(path, dir, filename, number)
             get_danmaku_with_hash(filename, path)
         end
     end
+end
+
+function reload_danmaku_with_current_api(force_enable)
+    local path = mp.get_property("path")
+    if not path or path == "" then return false end
+    local video = mp.get_property_native("current-tracks/video")
+    local duration = mp.get_property_number("duration", 0)
+    if not video or video["image"] or video["albumart"] or duration < 60 then
+        return false
+    end
+
+    DANMAKU.match_gen = (DANMAKU.match_gen or 0) + 1
+    DANMAKU.fetch_gen = (DANMAKU.fetch_gen or 0) + 1
+    DANMAKU.empty_fallback_episode_id = nil
+    DANMAKU.anime = nil
+    DANMAKU.episode = nil
+
+    for url, source in pairs(DANMAKU.sources) do
+        if source.from == "api_server" then
+            DANMAKU.sources[url] = nil
+        end
+    end
+
+    if force_enable then
+        ENABLED = true
+        set_danmaku_visibility(true)
+        mp.commandv("script-message-to", "uosc", "set", "show_danmaku", "on")
+    end
+
+    if not ENABLED then
+        COMMENTS = nil
+        mp.set_property_bool(HAS_DANMAKU, false)
+        return false
+    end
+
+    read_danmaku_source_record(path)
+    -- 仅保留与当前 API 源匹配的文件级历史，避免旧源占位
+    for url, source in pairs(DANMAKU.sources) do
+        if source.from == "api_server" and not is_same_api_server(source.api_server, options.api_server) then
+            DANMAKU.sources[url] = nil
+        end
+    end
+
+    if is_protocol(path) then
+        load_danmaku_for_url(path)
+        return true
+    end
+
+    local dir = get_parent_directory(path)
+    local filename = mp.get_property('filename/no-ext')
+    if dir and filename then
+        auto_load_danmaku(path, dir, filename)
+        return true
+    end
+    return false
 end
 
 function init(path)
@@ -1061,6 +1131,7 @@ mp.register_script_message("immediately_save_danmaku", save_danmaku)
 mp.register_script_message("open_source_delay_menu", open_delay_menu)
 mp.register_script_message("open_search_danmaku_menu", open_input_menu)
 mp.register_script_message("open_add_source_menu", open_add_menu)
+mp.register_script_message("open_api_server_menu", function() open_api_server_menu("open-menu") end)
 mp.register_script_message("open_add_total_menu", open_add_total_menu)
 mp.register_script_message("match-by-title", function(title, season, ep)
     if not options.auto_load or not get_danmaku_visibility() then return end

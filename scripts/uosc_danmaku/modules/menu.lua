@@ -1240,13 +1240,283 @@ end
 local total_menu_items_config = {
     { title = "搜索弹幕", action = "open_search_danmaku_menu" },
     { title = "添加弹幕源", action = "open_add_source_menu" },
+    { title = "弹幕 API 源", action = "open_api_server_menu", hint_fn = function() return api_server_short_label(options.api_server, true) end },
     { title = "弹幕延迟", action = "open_source_delay_menu" },
     { title = "弹幕样式", action = "open_danmaku_style_menu" },
     { title = "弹幕列表", action = "open_content_danmaku_menu" },
 }
 
-function open_add_total_menu_uosc()
-    if mp.get_property_native("user-data/uosc/menu/type") == "menu_total" then
+-- 弹幕 API 源切换与连通性测试状态
+local api_server_ui = {
+    status = nil,  -- nil | "testing" | "ok" | "error"
+    message = nil,
+    seq = 0,
+}
+
+local function get_open_uosc_menu_type()
+    return mp.get_property_native("user-data/uosc/menu/type")
+end
+
+local function refresh_open_api_server_menu()
+    local cur_type = get_open_uosc_menu_type()
+    if cur_type == "menu_api_server" then
+        open_api_server_menu("update-menu")
+        return true
+    elseif cur_type == "menu_total" then
+        open_add_total_menu_uosc("update-menu")
+        return true
+    end
+    return false
+end
+
+local function has_active_playable_video()
+    local path = mp.get_property("path")
+    if not path or path == "" then return false end
+    local video = mp.get_property_native("current-tracks/video")
+    if not video or video["image"] or video["albumart"] then return false end
+    local duration = mp.get_property_number("duration", 0)
+    return duration == 0 or duration >= 60
+end
+
+function open_api_server_menu(action)
+    if not uosc_available then
+        show_message("当前弹幕 API 源：" .. tostring(options.api_server), 4)
+        return
+    end
+    local is_update = (action == "update-menu")
+    if not is_update then
+        if get_open_uosc_menu_type() == "menu_api_server" then
+            mp.commandv("script-message-to", "uosc", "close-menu")
+            return
+        end
+    end
+
+    local current_url = normalize_api_server_url(options.api_server) or DANMAKU_DEFAULT_API_SERVER
+    local is_default = is_same_api_server(current_url, DANMAKU_DEFAULT_API_SERVER)
+    local has_video = has_active_playable_video()
+    local items = {}
+
+    if api_server_ui.status == "testing" then
+        table.insert(items, {
+            title = api_server_ui.message or "正在测试连通性…",
+            icon = "spinner",
+            selectable = false,
+            muted = true,
+            separator = true,
+        })
+    elseif api_server_ui.status == "ok" then
+        table.insert(items, {
+            title = api_server_ui.message or "连接正常",
+            icon = "check_circle",
+            selectable = false,
+            bold = true,
+            separator = true,
+        })
+    elseif api_server_ui.status == "error" then
+        table.insert(items, {
+            title = api_server_ui.message or "连接失败",
+            icon = "error_outline",
+            selectable = false,
+            muted = true,
+            separator = true,
+        })
+    end
+
+    -- 已保存的 API 源列表（默认中继 + 用户自定义源，当前生效项唯一高亮）
+    table.insert(items, {
+        title = api_server_short_label(DANMAKU_DEFAULT_API_SERVER, false),
+        hint = is_default and "默认 · 当前" or "默认中继",
+        icon = is_default and "radio_button_checked" or "radio_button_unchecked",
+        active = is_default,
+        keep_open = true,
+        separator = (#DANMAKU_SAVED_API_SERVERS == 0),
+        value = "server:" .. DANMAKU_DEFAULT_API_SERVER,
+    })
+
+    for idx, srv in ipairs(DANMAKU_SAVED_API_SERVERS) do
+        local active = is_same_api_server(current_url, srv)
+        table.insert(items, {
+            title = api_server_short_label(srv, false),
+            hint = active and "当前使用" or "切换",
+            icon = active and "radio_button_checked" or "radio_button_unchecked",
+            active = active,
+            keep_open = true,
+            separator = (idx == #DANMAKU_SAVED_API_SERVERS),
+            value = "server:" .. srv,
+            actions = {
+                { name = "delete", icon = "delete", label = "删除此源" },
+            },
+        })
+    end
+
+    table.insert(items, {
+        title = "从剪贴板添加并切换",
+        hint = "粘贴并测速",
+        icon = "content_paste",
+        keep_open = true,
+        value = "clipboard",
+    })
+
+    table.insert(items, {
+        title = "测试当前源连通性",
+        hint = api_server_ui.status == "testing" and "测试中…" or "测速",
+        icon = "network_check",
+        keep_open = true,
+        value = "test",
+    })
+
+    if has_video then
+        table.insert(items, {
+            title = "用当前源重新匹配本集",
+            hint = "重拉弹幕",
+            icon = "refresh",
+            keep_open = false,
+            value = "reload",
+        })
+    end
+
+    table.insert(items, {
+        title = "恢复默认弹幕源",
+        hint = is_default and "已是默认" or "默认中继",
+        icon = "restart_alt",
+        muted = is_default,
+        keep_open = true,
+        separator = true,
+        value = "reset",
+    })
+
+    table.insert(items, {
+        title = "返回弹幕设置",
+        icon = "arrow_back",
+        value = "back",
+    })
+
+    local menu_props = {
+        type = "menu_api_server",
+        title = "弹幕 API 源",
+        footnote = "输入或 Ctrl+V 粘贴兼容弹弹play v2 的地址（如自建 danmu_api）按 Enter 添加并切换",
+        search_style = "palette",
+        search_debounce = "submit",
+        on_search = { "script-message-to", mp.get_script_name(), "set-api-server-url" },
+        item_actions_place = "outside",
+        callback = { mp.get_script_name(), "setup-api-server" },
+        items = items,
+    }
+    mp.commandv("script-message-to", "uosc", action or "open-menu", utils.format_json(menu_props))
+end
+
+local function test_api_server_connection(prefix_label, target_url)
+    api_server_ui.seq = api_server_ui.seq + 1
+    local seq = api_server_ui.seq
+    local target = normalize_api_server_url(target_url or options.api_server) or DANMAKU_DEFAULT_API_SERVER
+    api_server_ui.status = "testing"
+    api_server_ui.message = (prefix_label or "") .. "正在测试 " .. api_server_short_label(target, true) .. " …"
+    if not refresh_open_api_server_menu() then
+        show_message(api_server_ui.message, 2.5)
+    end
+
+    local probe_url = target .. "/api/v2/search/anime?keyword=%E4%BD%A0%E7%9A%84%E5%90%8D%E5%AD%97"
+    local base_args = make_danmaku_request_args("GET", probe_url)
+    if not base_args then
+        api_server_ui.status = "error"
+        api_server_ui.message = "无法构建测试请求"
+        refresh_open_api_server_menu()
+        return
+    end
+    -- 在 URL 前插入超时、静默及状态码输出参数，并独立异步执行（不影响播放中弹幕加载的 async_running）
+    local args = {}
+    for i = 1, #base_args - 1 do
+        table.insert(args, base_args[i])
+    end
+    table.insert(args, "-sS")
+    table.insert(args, "--connect-timeout")
+    table.insert(args, "8")
+    table.insert(args, "--max-time")
+    table.insert(args, "12")
+    table.insert(args, "-w")
+    table.insert(args, "\n__HTTP_CODE__:%{http_code}")
+    table.insert(args, base_args[#base_args])
+
+    local t0 = mp.get_time()
+    mp.command_native_async({
+        name = "subprocess",
+        playback_only = false,
+        capture_stdout = true,
+        capture_stderr = true,
+        args = args,
+    }, function(success, result, err)
+        if seq ~= api_server_ui.seq then return end
+        local elapsed_ms = math.floor((mp.get_time() - t0) * 1000 + 0.5)
+        local stdout = (result and type(result.stdout) == "string") and result.stdout or ""
+        local stderr = (result and type(result.stderr) == "string") and result.stderr or ""
+
+        if not success or not result or result.status ~= 0 then
+            local detail = stderr:gsub("[\r\n]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+            if detail == "" then detail = tostring(err or "网络请求失败") end
+            if #detail > 60 then detail = detail:sub(1, 57) .. "…" end
+            api_server_ui.status = "error"
+            api_server_ui.message = "连接失败：" .. detail
+            msg.warn("弹幕 API 源测试失败 (" .. target .. "): " .. detail)
+        else
+            local body, code_str = stdout:match("^(.*)\n__HTTP_CODE__:(%d+)%s*$")
+            local http_code = tonumber(code_str) or 0
+            body = body or stdout
+            if http_code == 200 then
+                local parsed = utils.parse_json(body)
+                if type(parsed) == "table" and type(parsed.animes) == "table" then
+                    api_server_ui.status = "ok"
+                    api_server_ui.message = string.format(
+                        "%s连接正常 · %d ms（返回 %d 条）",
+                        prefix_label or "", elapsed_ms, #parsed.animes
+                    )
+                else
+                    api_server_ui.status = "error"
+                    api_server_ui.message = "响应格式不兼容弹弹play v2（缺少 animes 字段）"
+                end
+            elseif http_code == 401 or http_code == 403 then
+                api_server_ui.status = "error"
+                api_server_ui.message = string.format("鉴权失败 (HTTP %d)，请检查 Token 路径或签名", http_code)
+            elseif http_code > 0 then
+                api_server_ui.status = "error"
+                api_server_ui.message = string.format("接口返回 HTTP %d，请检查地址是否正确", http_code)
+            else
+                api_server_ui.status = "error"
+                api_server_ui.message = "未收到有效 HTTP 响应"
+            end
+        end
+
+        if not refresh_open_api_server_menu() then
+            show_message("弹幕源：" .. tostring(api_server_ui.message), 3.5)
+        end
+    end)
+end
+
+local function apply_api_server_url(raw_url, reload_if_changed)
+    local norm = normalize_api_server_url(raw_url)
+    if not norm then
+        api_server_ui.status = "error"
+        api_server_ui.message = "地址格式无效，请输入正确的 http(s):// 地址"
+        if not refresh_open_api_server_menu() then
+            show_message(api_server_ui.message, 3)
+        end
+        return
+    end
+
+    local changed = not is_same_api_server(options.api_server, norm)
+    add_saved_api_server(norm)
+    options.api_server = norm
+    save_api_server_config()
+
+    test_api_server_connection(changed and "已切换，" or "", norm)
+
+    if changed and reload_if_changed ~= false and has_active_playable_video() and ENABLED then
+        reload_danmaku_with_current_api(false)
+    end
+end
+
+function open_add_total_menu_uosc(action)
+    local is_update = (action == "update-menu")
+    if not is_update and get_open_uosc_menu_type() == "menu_total" then
         mp.commandv("script-message-to", "uosc", "close-menu")
         return
     end
@@ -1267,6 +1537,7 @@ function open_add_total_menu_uosc()
     for _, config in ipairs(total_menu_items_config) do
         table.insert(items, {
             title = config.title,
+            hint = config.hint_fn and config.hint_fn() or nil,
             value = { "script-message-to", mp.get_script_name(), config.action },
             keep_open = false,
             selectable = true,
@@ -1280,7 +1551,7 @@ function open_add_total_menu_uosc()
         items = items,
     }
     local json_props = utils.format_json(menu_props)
-    mp.commandv("script-message-to", "uosc", "open-menu", json_props)
+    mp.commandv("script-message-to", "uosc", action or "open-menu", json_props)
 end
 
 function open_add_total_menu_select()
@@ -1687,6 +1958,73 @@ mp.register_script_message('handle-danmaku-content-action', function(json)
             end
             mp.commandv("script-message-to", "uosc", "close-menu", "menu_content")
         end
+    end
+end)
+
+mp.register_script_message("set-api-server-url", function(raw_url)
+    local trimmed = tostring(raw_url or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if trimmed == "" then
+        api_server_ui.status = nil
+        api_server_ui.message = nil
+        refresh_open_api_server_menu()
+        return
+    end
+    apply_api_server_url(trimmed, true)
+end)
+
+mp.register_script_message("setup-api-server", function(json_str)
+    local event = utils.parse_json(json_str)
+    if not event or event.type ~= "activate" then return end
+
+    local val = tostring(event.value or "")
+    if event.action == "delete" then
+        local srv = val:match("^server:(.+)$")
+        if srv then
+            local was_active = is_same_api_server(options.api_server, srv)
+            if remove_saved_api_server(srv) then
+                api_server_ui.status = nil
+                api_server_ui.message = nil
+                if was_active then
+                    test_api_server_connection("已删除并回退默认，", options.api_server)
+                    if has_active_playable_video() and ENABLED then
+                        reload_danmaku_with_current_api(false)
+                    end
+                else
+                    refresh_open_api_server_menu()
+                end
+            end
+        end
+        return
+    end
+
+    local srv = val:match("^server:(.+)$")
+    if srv then
+        apply_api_server_url(srv, true)
+    elseif val == "clipboard" then
+        local text = mp.get_property("clipboard/text") or ""
+        text = text:gsub("^%s+", ""):gsub("%s+$", "")
+        if text == "" then
+            api_server_ui.status = "error"
+            api_server_ui.message = "剪贴板为空，请先复制弹幕 API 地址"
+            if not refresh_open_api_server_menu() then
+                show_message(api_server_ui.message, 2.5)
+            end
+            return
+        end
+        apply_api_server_url(text, true)
+    elseif val == "test" then
+        test_api_server_connection("", options.api_server)
+    elseif val == "reload" then
+        if uosc_available then
+            mp.commandv("script-message-to", "uosc", "close-menu", "menu_api_server")
+        end
+        if not reload_danmaku_with_current_api(true) then
+            show_message("当前没有正在播放的视频", 2.5)
+        end
+    elseif val == "reset" then
+        apply_api_server_url(DANMAKU_DEFAULT_API_SERVER, true)
+    elseif val == "back" then
+        open_add_total_menu_uosc("open-menu")
     end
 end)
 

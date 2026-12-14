@@ -72,16 +72,13 @@ function set_episode_id(input, from_menu, opts)
     local fetch_gen = DANMAKU.fetch_gen
 
     DANMAKU.source = "dandanplay"
-    local api_server = opts.api_server or options.api_server
+    local api_server = normalize_api_server_url(opts.api_server) or normalize_api_server_url(options.api_server) or options.api_server
     for url, source in pairs(DANMAKU.sources) do
         if source.from == "api_server" then
-            if not source.from_history then
+            if not source.from_history or not is_same_api_server(source.api_server, api_server) then
                 DANMAKU.sources[url] = nil
             else
                 DANMAKU.sources[url]["data"] = nil
-                if not opts.api_server and source.api_server then
-                    api_server = source.api_server
-                end
             end
         end
     end

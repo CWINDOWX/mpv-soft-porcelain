@@ -121,3 +121,217 @@ function load_saved_danmaku_style()
 end
 
 load_saved_danmaku_style()
+
+-- 弹幕 API 服务器列表与当前选择持久化（保存在 _cache/danmaku-api-servers.json）
+DANMAKU_API_SERVERS_PATH = mp.command_native({"expand-path", "~~/_cache/danmaku-api-servers.json"})
+
+local function is_local_or_private_host(host)
+    if not host then return false end
+    local h = host:lower():gsub(":%d+$", "")
+    if h == "localhost" or h == "127.0.0.1" or h == "0.0.0.0" or h == "::1" or h:match("^%[::1%]$") then
+        return true
+    end
+    if h:match("^10%.%d+%.%d+%.%d+$") or h:match("^192%.168%.%d+%.%d+$") then
+        return true
+    end
+    local b = tonumber(h:match("^172%.(%d+)%.%d+%.%d+$"))
+    if b and b >= 16 and b <= 31 then
+        return true
+    end
+    return false
+end
+
+function normalize_api_server_url(raw)
+    if type(raw) ~= "string" then return nil end
+    local s = raw:gsub("^%s+", ""):gsub("%s+$", "")
+    if s == "" then return nil end
+    -- 剥离首尾常见包裹引号
+    s = s:gsub('^["\']+', ""):gsub('["\']+$', "")
+    s = s:gsub("^%s+", ""):gsub("%s+$", "")
+    if s == "" or s:find("[%s%c]") then return nil end
+
+    if not s:match("^https?://") then
+        local first_seg = s:match("^([^/%?#]+)")
+        if is_local_or_private_host(first_seg) then
+            s = "http://" .. s
+        else
+            s = "https://" .. s
+        end
+    end
+
+    -- 去掉 query / fragment 与尾部斜杠
+    s = s:gsub("[?#].*$", ""):gsub("/+$", "")
+    -- 若用户误把 /api/v2 粘进了根地址，自动剥离，避免拼出 /api/v2/api/v2/...
+    local lower = s:lower()
+    if lower:sub(-7) == "/api/v2" then
+        s = s:sub(1, -8):gsub("/+$", "")
+    end
+
+    local scheme, rest = s:match("^(https?)://(.+)$")
+    if not scheme or not rest then return nil end
+    local host = rest:match("^([^/]+)")
+    if not host or host == "" or host:find("[^%w%-%._:%[%]]") then
+        return nil
+    end
+    -- 公网域名或 IP 需包含点、冒号或为 localhost
+    if not host:find("[%.%:]") and host:lower() ~= "localhost" then
+        return nil
+    end
+    return s
+end
+
+DANMAKU_DEFAULT_API_SERVER = normalize_api_server_url(options.api_server) or "https://danmaku-api.152468.xyz"
+options.api_server = DANMAKU_DEFAULT_API_SERVER
+DANMAKU_SAVED_API_SERVERS = {}
+
+function is_same_api_server(a, b)
+    local na = normalize_api_server_url(a) or DANMAKU_DEFAULT_API_SERVER
+    local nb = normalize_api_server_url(b) or DANMAKU_DEFAULT_API_SERVER
+    return na:lower() == nb:lower()
+end
+
+function api_server_short_label(url, compact)
+    local norm = normalize_api_server_url(url) or DANMAKU_DEFAULT_API_SERVER
+    if compact and is_same_api_server(norm, DANMAKU_DEFAULT_API_SERVER) then
+        return "默认中继"
+    end
+    local stripped = norm:gsub("^https?://", "")
+    if compact and #stripped > 18 then
+        return stripped:sub(1, 15) .. "…"
+    end
+    if #stripped > 34 then
+        return stripped:sub(1, 31) .. "…"
+    end
+    return stripped
+end
+
+local function ensure_parent_dir(file_path)
+    local dir = file_path:match("^(.*)[/\\][^/\\]+$")
+    if not dir or dir == "" then return end
+    if utils_opt.file_info(dir) then return end
+    if package.config:sub(1, 1) == "\\" then
+        mp.command_native({
+            name = "subprocess",
+            playback_only = false,
+            capture_stdout = true,
+            capture_stderr = true,
+            args = { "cmd", "/c", "mkdir", dir },
+        })
+    else
+        mp.command_native({
+            name = "subprocess",
+            playback_only = false,
+            capture_stdout = true,
+            capture_stderr = true,
+            args = { "mkdir", "-p", dir },
+        })
+    end
+end
+
+function save_api_server_config()
+    ensure_parent_dir(DANMAKU_API_SERVERS_PATH)
+    local clean_saved = {}
+    local seen = {}
+    seen[DANMAKU_DEFAULT_API_SERVER:lower()] = true
+    for _, item in ipairs(DANMAKU_SAVED_API_SERVERS) do
+        local norm = normalize_api_server_url(item)
+        if norm and not seen[norm:lower()] then
+            seen[norm:lower()] = true
+            table.insert(clean_saved, norm)
+        end
+    end
+    DANMAKU_SAVED_API_SERVERS = clean_saved
+
+    local payload = {
+        current = normalize_api_server_url(options.api_server) or DANMAKU_DEFAULT_API_SERVER,
+        saved = DANMAKU_SAVED_API_SERVERS,
+    }
+    local tmp_path = DANMAKU_API_SERVERS_PATH .. ".tmp"
+    local f = io.open(tmp_path, "wb")
+    if f then
+        f:write(utils_opt.format_json(payload) or "{}")
+        f:close()
+        os.remove(DANMAKU_API_SERVERS_PATH)
+        if os.rename(tmp_path, DANMAKU_API_SERVERS_PATH) then
+            return true
+        end
+    end
+    local f2 = io.open(DANMAKU_API_SERVERS_PATH, "wb")
+    if not f2 then return false end
+    f2:write(utils_opt.format_json(payload) or "{}")
+    f2:close()
+    return true
+end
+
+function add_saved_api_server(raw_url)
+    local norm = normalize_api_server_url(raw_url)
+    if not norm then return nil end
+    if not is_same_api_server(norm, DANMAKU_DEFAULT_API_SERVER) then
+        local exists = false
+        for i, item in ipairs(DANMAKU_SAVED_API_SERVERS) do
+            if is_same_api_server(item, norm) then
+                DANMAKU_SAVED_API_SERVERS[i] = norm
+                exists = true
+                break
+            end
+        end
+        if not exists then
+            table.insert(DANMAKU_SAVED_API_SERVERS, 1, norm)
+            while #DANMAKU_SAVED_API_SERVERS > 12 do
+                table.remove(DANMAKU_SAVED_API_SERVERS)
+            end
+        end
+    end
+    return norm
+end
+
+function remove_saved_api_server(raw_url)
+    local norm = normalize_api_server_url(raw_url)
+    if not norm or is_same_api_server(norm, DANMAKU_DEFAULT_API_SERVER) then
+        return false
+    end
+    local removed = false
+    for i = #DANMAKU_SAVED_API_SERVERS, 1, -1 do
+        if is_same_api_server(DANMAKU_SAVED_API_SERVERS[i], norm) then
+            table.remove(DANMAKU_SAVED_API_SERVERS, i)
+            removed = true
+        end
+    end
+    if removed then
+        if is_same_api_server(options.api_server, norm) then
+            options.api_server = DANMAKU_DEFAULT_API_SERVER
+        end
+        save_api_server_config()
+    end
+    return removed
+end
+
+function load_saved_api_server_config()
+    local f = io.open(DANMAKU_API_SERVERS_PATH, "rb")
+    if not f then return end
+    local raw = f:read("*a")
+    f:close()
+    local parsed = raw and utils_opt.parse_json(raw)
+    if type(parsed) ~= "table" then return end
+    DANMAKU_SAVED_API_SERVERS = {}
+    if type(parsed.saved) == "table" then
+        local seen = {}
+        seen[DANMAKU_DEFAULT_API_SERVER:lower()] = true
+        for _, item in ipairs(parsed.saved) do
+            local norm = normalize_api_server_url(item)
+            if norm and not seen[norm:lower()] then
+                seen[norm:lower()] = true
+                table.insert(DANMAKU_SAVED_API_SERVERS, norm)
+            end
+        end
+    end
+    local cur = normalize_api_server_url(parsed.current)
+    if cur then
+        options.api_server = cur
+        if not is_same_api_server(cur, DANMAKU_DEFAULT_API_SERVER) then
+            add_saved_api_server(cur)
+        end
+    end
+end
+
+load_saved_api_server_config()

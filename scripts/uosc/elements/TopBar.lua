@@ -15,7 +15,6 @@ function TopBar:init()
 	self.icon_size, self.font_size, self.title_by = 1, 1, 1
 	self.show_alt_as_main = false
 	self.show_filename = false
-	self.danmaku_match = nil
 	self.bangumi_match = nil
 	self.recognized_title = nil
 	self.main_title, self.alt_title = nil, nil
@@ -95,13 +94,9 @@ function TopBar:register_observers()
 		end)
 	end
 
-	-- Smart anime recognition metadata (uosc_danmaku preferred, bangumi_sync fallback)
+	-- Smart anime recognition metadata (strictly from Bangumi only)
 	self:observe_mp_property('path', 'string', function()
 		self.show_filename = false
-		self:refresh_recognized_title()
-	end)
-	self:observe_mp_property('user-data/uosc_danmaku/match-info', 'native', function(_, info)
-		self.danmaku_match = type(info) == 'table' and info or nil
 		self:refresh_recognized_title()
 	end)
 	self:observe_mp_property('user-data/bangumi_sync/match-info', 'native', function(_, info)
@@ -151,79 +146,27 @@ local function split_episode_label(ep_str)
 	return nil, ep_str
 end
 
-local function extract_filename_episode_title(path)
-	if not path or path == '' or path:match('^https?://') then return nil end
-	local name = path:match('[^/\\]+$') or path
-	name = name:gsub('%.[^%.]+$', '')
-	local after = name:match('[Ss]%d%d?[._%s%-]*[Ee][Pp]?%d%d?%d?[._%s%-]+(.+)$')
-		or name:match('[._%s%-][Ee][Pp]?%d%d?%d?[._%s%-]+(.+)$')
-	if not after then return nil end
-	after = after:gsub('%b[]', ' '):gsub('%b()', ' '):gsub('【.-】', ' ')
-	after = after:gsub('[._]+', ' ')
-	local cut_patterns = {
-		'%f[%w][24][Kk]%f[%W].*',
-		'%f[%w]%d%d%d+[pPiI]%f[%W].*',
-		'%f[%w][Ww][Ee][Bb][%s%-]?[Dd][Ll].*',
-		'%f[%w][Ww][Ee][Bb][Rr][Ii][Pp].*',
-		'%f[%w][Bb][Dd][Rr][Ii][Pp].*',
-		'%f[%w][Bb][Ll][Uu][%-]?[Rr][Aa][Yy].*',
-		'%f[%w][Hh][Ee][Vv][Cc].*',
-		'%f[%w][Hh]%s*26[45].*',
-		'%f[%w][Xx]26[45].*',
-		'%f[%w][Aa][Vv]1%f[%W].*',
-		'%f[%w]10[Bb][Ii][Tt].*',
-		'%f[%w]8[Bb][Ii][Tt].*',
-		'%f[%w][Aa][Aa][Cc]%d*.*',
-		'%f[%w][Ff][Ll][Aa][Cc].*',
-		'%f[%w][Dd][Dd][Pp]%d*.*',
-		'%f[%w][Cc][Rr]%f[%W].*',
-		'%f[%w][Aa][Mm][Zz][Nn]%f[%W].*',
-		'%f[%w][Nn][Ff]%f[%W].*',
-		'%f[%w][Bb][%-][Gg][Ll][Oo][Bb][Aa][Ll].*',
-		'%f[%w][Bb][Aa][Hh][Aa]%f[%W].*',
-		'%f[%w][Cc][Hh][SsTt]%f[%W].*',
-		'%f[%w][Gg][Bb]%f[%W].*',
-		'%f[%w][Bb][Ii][Gg]5%f[%W].*',
-		'%f[%w][Jj][Pp][Nn]%f[%W].*',
-	}
-	for _, pat in ipairs(cut_patterns) do
-		after = after:gsub(pat, '')
-	end
-	after = trim_str(after:gsub('%s+', ' '):gsub('[%-%s_]+$', ''))
-	local low = after:lower()
-	if #after < 2 or low == 'chapters' or low == 'final' or low == 'end' or low == 'uncensored'
-		or low:match('^v%d+$') or low:match('^[%d%p%s]+$') then
-		return nil
-	end
-	return after
-end
-
 function TopBar:refresh_recognized_title()
 	local cur_path = mp.get_property('path') or ''
-	local dm, bgm = nil, nil
-	if self.danmaku_match and trim_str(self.danmaku_match.anime) ~= ''
-		and (not self.danmaku_match.path or self.danmaku_match.path == '' or self.danmaku_match.path == cur_path) then
-		dm = self.danmaku_match
-	end
+	local bgm = nil
 	if self.bangumi_match and trim_str(self.bangumi_match.anime) ~= ''
 		and (not self.bangumi_match.path or self.bangumi_match.path == '' or self.bangumi_match.path == cur_path) then
 		bgm = self.bangumi_match
 	end
 
-	local anime = (dm and trim_str(dm.anime)) or (bgm and trim_str(bgm.anime)) or nil
+	local anime = bgm and trim_str(bgm.anime) or nil
 	if anime and anime ~= '' then
-		local dm_num, dm_ep_title = split_episode_label(dm and dm.episode)
-		local bgm_num, bgm_ep_title = split_episode_label(bgm and bgm.episode)
-		if bgm and trim_str(bgm.episode_title) ~= '' then
+		local bgm_num, bgm_ep_title = split_episode_label(bgm.episode)
+		if trim_str(bgm.episode_title) ~= '' then
 			bgm_ep_title = trim_str(bgm.episode_title)
 		end
 
-		local ep_num = dm_num or bgm_num
-		if not ep_num and bgm and bgm.episode_num then
+		local ep_num = bgm_num
+		if not ep_num and bgm.episode_num then
 			ep_num = '第' .. tostring(bgm.episode_num) .. '话'
 		end
 
-		local ep_title = bgm_ep_title or dm_ep_title or extract_filename_episode_title(cur_path)
+		local ep_title = bgm_ep_title
 		if ep_title then
 			ep_title = trim_str(ep_title)
 			if ep_num and ep_title:sub(1, #ep_num) == ep_num then

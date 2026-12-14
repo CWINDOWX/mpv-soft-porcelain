@@ -1,7 +1,7 @@
 local msg   = require 'mp.msg'
 local utils = require 'mp.utils'
-local s2t   = require("dicts/s2t_chars")
-local t2s   = require("dicts/t2s_chars")
+local s2t   = nil
+local t2s   = nil
 
 local function ass_escape(text)
     return text:gsub("\\", "\\\\")
@@ -119,8 +119,10 @@ end
 
 local function ch_convert(str)
     if options.chConvert == 1 then
+        if not t2s then t2s = require("dicts/t2s_chars") end
         return convert(str, t2s)
     elseif options.chConvert == 2 then
+        if not s2t then s2t = require("dicts/s2t_chars") end
         return convert(str, s2t)
     end
     return str
@@ -594,16 +596,12 @@ function convert_danmaku_to_ass_events(force)
         end
     end
 
-    if options.max_screen_danmaku > 0 and options.merge_tolerance <= 0 then
-        options.merge_tolerance = options.scrolltime
-    end
-
     danmakus = merge_duplicate_danmaku(danmakus, options.merge_tolerance)
 
     if #danmakus == 0 then
         if not force then
-            show_message("该集弹幕内容为空，结束加载", 3)
-            msg.verbose("该集弹幕内容为空，结束加载")
+            show_message("暂无弹幕", 3)
+            msg.verbose("暂无弹幕")
         end
         COMMENTS = {}
         return
@@ -715,7 +713,7 @@ function convert_danmaku_to_ass_events(force)
                 source = d.source,
             }
             table.insert(ass_events, event)
-            COMMENTS = ass_events
         end
     end
+    COMMENTS = ass_events
 end

@@ -47,55 +47,9 @@ local P = {
     ui_font = mp.get_property("osd-font") or "Microsoft YaHei UI",
 }
 
-local PRESETS = {
-    {
-        id = "comfort", label = "清爽",
-        values = {
-            fontname = "Microsoft YaHei UI", fontsize = 36, opacity = 0.78,
-            displayarea = 0.72, scrolltime = 13, fixtime = 5, bold = true,
-            outline = 1.0, shadow = 0.5, max_screen_danmaku = 0, merge_tolerance = 5,
-            block_top = false, block_bottom = false, block_scroll = false, block_color = false,
-        }
-    },
-    {
-        id = "soft", label = "护眼",
-        values = {
-            fontsize = 32, opacity = 0.50, displayarea = 0.50, scrolltime = 15,
-            fixtime = 4, bold = false, outline = 0.8, shadow = 0.4, max_screen_danmaku = 40,
-            block_bottom = true,
-        }
-    },
-    {
-        id = "large", label = "大字",
-        values = {
-            fontsize = 46, opacity = 0.88, displayarea = 0.72, scrolltime = 12,
-            fixtime = 5, bold = true, outline = 1.6, shadow = 0.9,
-        }
-    },
-    {
-        id = "minimal", label = "极简",
-        values = {
-            fontsize = 30, opacity = 0.62, displayarea = 0.35, scrolltime = 14,
-            fixtime = 4, bold = false, outline = 0.8, shadow = 0.4, max_screen_danmaku = 25,
-            merge_tolerance = 8, block_top = true, block_bottom = true, block_color = true,
-        }
-    },
-    {
-        id = "party", label = "狂欢",
-        values = {
-            fontsize = 38, opacity = 0.88, displayarea = 0.95, scrolltime = 11,
-            fixtime = 5, bold = true, outline = 1.0, shadow = 0.5, max_screen_danmaku = 0,
-            merge_tolerance = 3, block_top = false, block_bottom = false, block_scroll = false, block_color = false,
-        }
-    },
-}
-
-local FONTS = {
-    { id = "Microsoft YaHei UI", label = "默认" },
-    { id = "SimHei",             label = "黑体" },
-    { id = "KaiTi",              label = "楷体" },
-    { id = "__more__",           label = "更多字体" },
-}
+-- 预设列表与字体选项均与 options.lua / settings_center.lua 保持单一数据源同步
+-- 预设切换绝不修改 options.fontname；字体只保留「系统默认」与「自定义」两项
+local DEFAULT_DM_FONT = "Microsoft YaHei UI"
 
 -- Slider definitions with curated magnetic snap points (贴合点)
 -- Note: `scrolltime` uses inverted slider direction so dragging RIGHT = faster!
@@ -169,7 +123,7 @@ local SLIDERS = {
         fmt = function(v)
             local s = math.floor(v + 0.5)
             local tag = s >= 17 and "慢" or (s >= 14 and "柔和" or (s >= 12 and "标准" or (s >= 9 and "较快" or "极速")))
-            return string.format("%s (%ds)", tag, s)
+            return string.format("%s · %ds", tag, s)
         end,
     },
     {
@@ -277,6 +231,9 @@ local function schedule_apply(need_rebuild, save_now)
     if save_now and type(save_danmaku_style) == "function" then
         save_danmaku_style()
     end
+    if type(publish_danmaku_state) == "function" then
+        publish_danmaku_state()
+    end
     if need_rebuild then
         if P.rebuild_timer then P.rebuild_timer:kill() end
         P.rebuild_timer = mp.add_timeout(0.18, function()
@@ -291,6 +248,9 @@ local function schedule_apply(need_rebuild, save_now)
             end
             if type(save_danmaku_style) == "function" then
                 save_danmaku_style()
+            end
+            if type(publish_danmaku_state) == "function" then
+                publish_danmaku_state()
             end
         end)
     end
@@ -445,26 +405,40 @@ local function render_panel()
     draw_rrect(ass, cx1, y, cx2, y + 1, 0, C_BGT, op * 0.10, 0)
     y = y + math.floor(6 * scale)
 
-    -- === Section 1: 5 Preset Chips ===
+    -- === Section 1: Editable Preset Chips (synced with options.lua; never touches fontname) ===
+    local presets_list = DANMAKU_STYLE_PRESETS or {}
     local chip_gap = math.floor(6 * scale)
-    local chip_w = (cw - chip_gap * (#PRESETS - 1)) / #PRESETS
-    for idx, pr in ipairs(PRESETS) do
+    local chip_w = (#presets_list > 0) and ((cw - chip_gap * (#presets_list - 1)) / #presets_list) or cw
+    for idx, pr in ipairs(presets_list) do
         local px1 = math.floor(cx1 + (idx - 1) * (chip_w + chip_gap) + 0.5)
         local px2 = math.floor(px1 + chip_w + 0.5)
         local prect = { ax = px1, ay = y, bx = px2, by = y + preset_h }
         local pid = "preset_" .. pr.id
+        local active = (DANMAKU_ACTIVE_PRESET_ID == pr.id)
         local hov = (P.hover_id == pid)
         draw_rrect(ass, prect.ax, prect.ay, prect.bx, prect.by, math.floor(8 * scale),
-            hov and C_FG or C_WHITE, op * (hov and 0.96 or 0.94), 0)
-        draw_txt(ass, (prect.ax + prect.bx) / 2, (prect.ay + prect.by) / 2, 5, pr.label,
-            math.floor(12.5 * scale), hov and C_FGT or C_BGT, op, hov)
+            active and C_FG or (hov and C_FG_SOFT or C_WHITE), op * 0.96, 0)
+        local label = tostring(pr.title or pr.id)
+        local out_ch, cnt = {}, 0
+        for ch in label:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+            cnt = cnt + 1
+            if cnt > 6 then label = table.concat(out_ch) .. "…"; break end
+            out_ch[cnt] = ch
+        end
+        draw_txt(ass, (prect.ax + prect.bx) / 2, (prect.ay + prect.by) / 2, 5, label,
+            math.floor(12 * scale), active and C_FGT or C_BGT, op, active or hov)
         table.insert(P.hitboxes, {
             id = pid, kind = "button", rect = prect,
             on_click = function()
-                for k, v in pairs(pr.values) do options[k] = v end
+                for _, k in ipairs(DANMAKU_PRESET_STYLE_KEYS) do
+                    if pr.values and pr.values[k] ~= nil then
+                        options[k] = pr.values[k]
+                    end
+                end
+                DANMAKU_ACTIVE_PRESET_ID = pr.id
                 schedule_apply(true, true)
                 render_panel()
-                mp.osd_message("弹幕风格：" .. pr.label, 1.5)
+                mp.osd_message("弹幕样式：" .. tostring(pr.title or pr.id), 1.5)
             end
         })
     end
@@ -554,48 +528,59 @@ local function render_panel()
     draw_rrect(ass, cx1, y, cx2, y + 1, 0, C_BGT, op * 0.09, 0)
     y = y + math.floor(8 * scale)
 
-    -- === Section 3: Font Family Chips ===
-    local f_gap = math.floor(6 * scale)
-    local f_w = (cw - f_gap * (#FONTS - 1)) / #FONTS
-    local cur_font = tostring(options.fontname or "Microsoft YaHei UI")
-    local is_quick_font = false
-    for _, fn in ipairs(FONTS) do
-        if fn.id ~= "__more__" and cur_font == fn.id then
-            is_quick_font = true
-            break
+    -- === Section 3: Font Family (System Default + Custom only) ===
+    local f_gap = math.floor(8 * scale)
+    local cur_font = tostring(options.fontname or DEFAULT_DM_FONT)
+    local is_default_font = (cur_font == DEFAULT_DM_FONT or cur_font == "")
+    local def_w = math.floor(cw * 0.38)
+    local cust_w = cw - def_w - f_gap
+
+    local def_rect = { ax = cx1, ay = y, bx = cx1 + def_w, by = y + font_row_h }
+    local def_hov = (P.hover_id == "font_default")
+    draw_rrect(ass, def_rect.ax, def_rect.ay, def_rect.bx, def_rect.by, math.floor(8 * scale),
+        is_default_font and C_FG or (def_hov and C_FG_SOFT or C_WHITE), op * 0.96, 0)
+    draw_txt(ass, (def_rect.ax + def_rect.bx) / 2, (def_rect.ay + def_rect.by) / 2, 5, "系统默认",
+        math.floor(12 * scale), is_default_font and C_FGT or C_BGT, op, is_default_font)
+    table.insert(P.hitboxes, {
+        id = "font_default", kind = "button", rect = def_rect,
+        on_click = function()
+            options.fontname = DEFAULT_DM_FONT
+            schedule_apply(false, true)
+            render_panel()
         end
+    })
+
+    local cust_rect = { ax = cx1 + def_w + f_gap, ay = y, bx = cx2, by = y + font_row_h }
+    local cust_hov = (P.hover_id == "font_custom")
+    local cust_label = "自定义字体…"
+    if not is_default_font then
+        local out_f, cnt_f = {}, 0
+        for ch in cur_font:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+            cnt_f = cnt_f + 1
+            if cnt_f > 9 then cust_label = "自定义：" .. table.concat(out_f) .. "…"; break end
+            out_f[cnt_f] = ch
+        end
+        if cnt_f <= 9 then cust_label = "自定义：" .. cur_font end
     end
-    for idx, fn in ipairs(FONTS) do
-        local fx1 = math.floor(cx1 + (idx - 1) * (f_w + f_gap) + 0.5)
-        local frect = { ax = fx1, ay = y, bx = math.floor(fx1 + f_w + 0.5), by = y + font_row_h }
-        local fid = "font_" .. idx
-        local is_more = (fn.id == "__more__")
-        local active = is_more and (not is_quick_font) or (cur_font == fn.id)
-        local hov = (P.hover_id == fid)
-        draw_rrect(ass, frect.ax, frect.ay, frect.bx, frect.by, math.floor(8 * scale),
-            active and C_FG or (hov and C_FG_SOFT or C_WHITE), op * 0.96, 0)
-        draw_txt(ass, (frect.ax + frect.bx) / 2, (frect.ay + frect.by) / 2, 5, fn.label,
-            math.floor(12 * scale), active and C_FGT or C_BGT, op, active)
-        table.insert(P.hitboxes, {
-            id = fid, kind = "button", rect = frect,
-            on_click = function()
-                if is_more then
-                    close_panel()
-                    mp.commandv("script-message-to", "font_picker", "open-danmaku-font")
-                    return
-                end
-                options.fontname = fn.id
-                schedule_apply(false, true)
-                render_panel()
-            end
-        })
-    end
+    draw_rrect(ass, cust_rect.ax, cust_rect.ay, cust_rect.bx, cust_rect.by, math.floor(8 * scale),
+        (not is_default_font) and C_FG or (cust_hov and C_FG_SOFT or C_WHITE), op * 0.96, 0)
+    draw_txt(ass, (cust_rect.ax + cust_rect.bx) / 2, (cust_rect.ay + cust_rect.by) / 2, 5, cust_label,
+        math.floor(11.8 * scale), (not is_default_font) and C_FGT or C_BGT, op, not is_default_font)
+    table.insert(P.hitboxes, {
+        id = "font_custom", kind = "button", rect = cust_rect,
+        on_click = function()
+            close_danmaku_style_panel(true)
+            mp.add_timeout(0.03, function()
+                mp.commandv("script-message-to", "font_picker", "open-danmaku-font")
+            end)
+        end
+    })
     y = y + font_row_h + math.floor(8 * scale)
 
     -- === Section 4: 6 Filter & Style Toggle Pills (2 rows × 3 cols) ===
     local merge_t = tonumber(options.merge_tolerance) or 5
     local toggles = {
-        { id = "tg_bold",   label = "字体加粗", active = options.bold == true,
+        { id = "tg_bold",   label = "粗体", active = options.bold == true,
           click = function() options.bold = not (options.bold == true); schedule_apply(false, true) end },
         { id = "tg_top",    label = "屏蔽顶部", active = options.block_top == true,
           click = function() options.block_top = not (options.block_top == true); schedule_apply(false, true) end },
@@ -664,11 +649,15 @@ local function render_panel()
         id = "btn_reset", kind = "button", rect = rst_rect,
         on_click = function()
             if type(DANMAKU_STYLE_DEFAULTS) == "table" then
-                for k, v in pairs(DANMAKU_STYLE_DEFAULTS) do options[k] = v end
+                for _, k in ipairs(DANMAKU_PRESET_STYLE_KEYS) do
+                    if DANMAKU_STYLE_DEFAULTS[k] ~= nil then
+                        options[k] = DANMAKU_STYLE_DEFAULTS[k]
+                    end
+                end
             end
             schedule_apply(true, true)
             render_panel()
-            mp.osd_message("已恢复默认弹幕样式", 1.8)
+            mp.osd_message("已恢复默认样式", 1.8)
         end
     })
 

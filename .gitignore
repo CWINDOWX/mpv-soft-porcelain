@@ -9,8 +9,12 @@ danmaku-ass/
 saved-props.json
 saved-shader-preset.json
 saved-danmaku-style.json
+saved-danmaku-presets.json
+saved-danmaku-api.json
+saved-bangumi-prefs.json
 saved-chapter-skip.json
 saved-ui-font.json
 saved-theme.json
+saved-player-prefs.json
 bangumi-auth.json
 bangumi-map.json

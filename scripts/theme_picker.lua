@@ -1,12 +1,7 @@
 --[[
-    柔雾瓷白 · 多主题配色管理器（6 套精选柔和主题，全界面实时切换与持久化）
-    - 入口：右键菜单「工具 → 主题配色」或 script-message-to theme_picker open-menu
-    - 快捷键/消息：
-        script-message-to theme_picker open-menu   打开主题选择菜单（点击即实时预览）
-        script-message-to theme_picker set <id>    直接切换指定主题
-        script-message-to theme_picker cycle       顺序循环切换主题
+    多主题配色管理器（6 套统一柔和主题，全界面实时切换与持久化）
     - 持久化：~~/saved-theme.json
-    - 广播属性：user-data/porcelain/theme（uosc 与全部自定义面板/浮窗实时同步配色）
+    - 广播属性：user-data/porcelain/theme（当前主题）与 user-data/porcelain/themes（全部主题元数据）
 ]]
 
 local mp = require("mp")
@@ -26,7 +21,6 @@ local THEMES = {
     {
         id = "porcelain",
         name = "柔雾瓷白",
-        hint = "瓷白浅底 · 静谧钴蓝",
         is_dark = false,
         bg            = "F4F6FA",
         idle_bg       = "#E9EEF5",
@@ -50,7 +44,6 @@ local THEMES = {
     {
         id = "sakura",
         name = "樱雾浅粉",
-        hint = "樱雾奶白 · 淡雅绯樱",
         is_dark = false,
         bg            = "FBF4F6",
         idle_bg       = "#F3E7EB",
@@ -74,7 +67,6 @@ local THEMES = {
     {
         id = "celadon",
         name = "青瓷抹茶",
-        hint = "冰青瓷白 · 温润竹绿",
         is_dark = false,
         bg            = "F2F7F4",
         idle_bg       = "#E4EFE9",
@@ -98,7 +90,6 @@ local THEMES = {
     {
         id = "amber",
         name = "暖纸琥珀",
-        hint = "暖杏米纸 · 温润琥珀",
         is_dark = false,
         bg            = "FAF6EF",
         idle_bg       = "#F1EADF",
@@ -122,7 +113,6 @@ local THEMES = {
     {
         id = "midnight",
         name = "暮夜深蓝",
-        hint = "暮夜深蓝 · 晴空柔蓝",
         is_dark = true,
         bg            = "161E2B",
         idle_bg       = "#111824",
@@ -146,7 +136,6 @@ local THEMES = {
     {
         id = "obsidian",
         name = "极夜墨黑",
-        hint = "极夜深墨 · 冰雾蓝白",
         is_dark = true,
         bg            = "0E1117",
         idle_bg       = "#080A0F",
@@ -225,6 +214,22 @@ local function build_payload(t)
     }
 end
 
+local function publish_theme_list()
+    local cards = {}
+    for i, t in ipairs(THEMES) do
+        cards[i] = {
+            id      = t.id,
+            name    = t.name,
+            is_dark = t.is_dark,
+            bg      = rgb_to_bgr(t.bg),
+            surface = rgb_to_bgr(t.surface),
+            fg      = rgb_to_bgr(t.fg),
+            bgt     = rgb_to_bgr(t.bgt),
+        }
+    end
+    mp.set_property_native("user-data/porcelain/themes", cards)
+end
+
 local function sync_background_color()
     local t = THEMES_BY_ID[current_id] or THEMES[1]
     local is_idle = mp.get_property_bool("idle-active", false)
@@ -240,62 +245,19 @@ local function apply_theme(id, persist, notify)
         save_theme(t.id)
     end
     if notify then
-        mp.osd_message("主题配色：" .. t.name, 1.8)
+        mp.osd_message("主题：" .. t.name, 1.8)
     end
 end
 
-local function open_menu(action)
-    if (not action or action == "open-menu")
-        and mp.get_property_native("user-data/uosc/menu/type") == "theme_picker_menu" then
-        mp.commandv("script-message-to", "uosc", "close-menu")
-        return
-    end
-
-    local items = {}
-    for i, t in ipairs(THEMES) do
-        local active = (t.id == current_id)
-        local icon = active and "check_circle" or (t.is_dark and "dark_mode" or "light_mode")
-        table.insert(items, {
-            title = t.name,
-            hint = t.hint,
-            icon = icon,
-            active = active,
-            keep_open = true,
-            separator = (i == 4), -- subtle divider between 4 light themes and 2 dark themes
-            value = { "script-message-to", "theme_picker", "set", t.id },
-        })
-    end
-
-    local menu = {
-        type = "theme_picker_menu",
-        title = "主题配色",
-        search_style = "disabled",
-        items = items,
-    }
-    mp.commandv("script-message-to", "uosc", action or "open-menu", utils.format_json(menu))
-end
-
-mp.register_script_message("open-menu", function()
-    open_menu("open-menu")
-end)
-
-mp.register_script_message("set", function(id)
+mp.register_script_message("set", function(id, mode)
     if not THEMES_BY_ID[id] then return end
-    apply_theme(id, true, false)
-    if mp.get_property_native("user-data/uosc/menu/type") == "theme_picker_menu" then
-        open_menu("update-menu")
-    else
-        mp.osd_message("主题配色：" .. THEMES_BY_ID[id].name, 1.8)
-    end
+    apply_theme(id, true, mode ~= "silent")
 end)
 
 mp.register_script_message("cycle", function()
     local cur = THEMES_BY_ID[current_id] or THEMES[1]
     local nxt = THEMES[(cur._index % #THEMES) + 1]
     apply_theme(nxt.id, true, true)
-    if mp.get_property_native("user-data/uosc/menu/type") == "theme_picker_menu" then
-        open_menu("update-menu")
-    end
 end)
 
 mp.observe_property("idle-active", "bool", function()
@@ -303,5 +265,6 @@ mp.observe_property("idle-active", "bool", function()
 end)
 
 -- Startup init
+publish_theme_list()
 current_id = load_saved_theme()
 apply_theme(current_id, false, false)

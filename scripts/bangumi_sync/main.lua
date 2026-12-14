@@ -25,7 +25,9 @@ options.read_options(script_opts, "bangumi_sync")
 local CFG_DIR = mp.command_native({"expand-path", "~~/"})
 local SCRIPT_DIR = mp.get_script_directory()
 local CLI_PATH = utils.join_path(SCRIPT_DIR, "bgm_cli.py")
-local PREF_PATH = mp.command_native({"expand-path", "~~/_cache/bangumi-sync-pref.json"})
+local AUTH_PATH = mp.command_native({"expand-path", "~~/bangumi-auth.json"})
+local PREF_PATH = mp.command_native({"expand-path", "~~/saved-bangumi-prefs.json"})
+local LEGACY_PREF_PATH = mp.command_native({"expand-path", "~~/_cache/bangumi-sync-pref.json"})
 
 -- Find bundled mpv-lazy python.exe first, then fallback to PATH python
 local function find_python()
@@ -74,7 +76,6 @@ local state = {
 }
 
 local open_main_menu
-local open_mirror_menu
 local open_end_prompt
 local hide_end_prompt
 local is_end_prompt_open
@@ -102,7 +103,7 @@ local function api_host_label(url, compact)
     local norm = normalize_api_base(url) or DEFAULT_API_BASE
     local host = norm:match("^https?://([^/]+)") or norm
     if norm == DEFAULT_API_BASE then
-        return compact and "官方" or (host .. "（官方）")
+        return "官方"
     end
     if compact and #host > 16 then
         return host:sub(1, 15) .. "…"
@@ -111,8 +112,13 @@ local function api_host_label(url, compact)
 end
 
 local function load_prefs()
-    local f = io.open(PREF_PATH, "rb")
     local has_pref_api = false
+    local migrated = false
+    local f = io.open(PREF_PATH, "rb")
+    if not f then
+        f = io.open(LEGACY_PREF_PATH, "rb")
+        if f then migrated = true end
+    end
     if f then
         local raw = f:read("*a")
         f:close()
@@ -141,6 +147,21 @@ local function load_prefs()
         local norm = normalize_api_base(script_opts.api_base)
         if norm then
             state.api_base = norm
+        end
+    end
+    if migrated then
+        local payload = {
+            mode = state.mode,
+            remaining_sec = state.remaining_sec,
+            api_base = state.api_base,
+        }
+        if state.prompt_timeout_custom then
+            payload.prompt_timeout = state.prompt_timeout
+        end
+        local wf = io.open(PREF_PATH, "wb")
+        if wf then
+            wf:write(utils.format_json(payload) or "{}")
+            wf:close()
         end
     end
 end
@@ -231,12 +252,8 @@ end
 
 local function refresh_open_bgm_menu()
     local refreshed = false
-    local cur_type = get_open_menu_type()
-    if cur_type == "bgm_main_menu" then
+    if get_open_menu_type() == "bgm_main_menu" then
         open_main_menu("update-menu")
-        refreshed = true
-    elseif cur_type == "bgm_mirror_menu" then
-        open_mirror_menu("update-menu")
         refreshed = true
     end
     if is_end_prompt_open and is_end_prompt_open() then
@@ -272,20 +289,46 @@ local function update_uosc_button()
     }))
 end
 
+local function publish_bangumi_state()
+    mp.set_property_native("user-data/porcelain/bangumi-state", {
+        logged_in = state.logged_in == true,
+        nickname = tostring(state.nickname or ""),
+        username = tostring(state.username or ""),
+        mode = state.mode,
+        prompt_timeout = state.prompt_timeout,
+        remaining_sec = state.remaining_sec,
+        api_base = state.api_base,
+        is_official = (state.api_base == DEFAULT_API_BASE),
+        mirror_status = state.mirror_status,
+        mirror_message = state.mirror_message,
+        login_status = state.login_status,
+        login_error = state.login_error,
+    })
+end
+
 local function refresh_status(cb)
-    run_cli({ "status" }, function(res)
-        if res.ok and res.logged_in then
-            state.logged_in = true
-            state.username = res.username
-            state.nickname = res.nickname
-        else
-            state.logged_in = false
-            state.username = nil
-            state.nickname = nil
+    state.logged_in = false
+    state.username = nil
+    state.nickname = nil
+    local f = io.open(AUTH_PATH, "rb")
+    if f then
+        local raw = f:read("*a")
+        f:close()
+        if raw then
+            raw = raw:gsub("^\239\187\191", "")
+            local auth = utils.parse_json(raw)
+            local user = type(auth) == "table" and auth.user or nil
+            if type(auth) == "table" and type(auth.token) == "string" and auth.token ~= ""
+                and type(user) == "table" and type(user.username) == "string" and user.username ~= "" then
+                state.logged_in = true
+                state.username = user.username
+                state.nickname = (type(user.nickname) == "string" and user.nickname ~= "") and user.nickname or user.username
+            end
         end
-        update_uosc_button()
-        if cb then cb() end
-    end)
+    end
+    update_uosc_button()
+    publish_bangumi_state()
+    if cb then cb() end
 end
 
 local CN_SEASON_MAP = {
@@ -324,6 +367,11 @@ local function match_current_file(hint_anime, hint_episode)
     local req_seq = state.match_seq
     if hint_anime and hint_anime ~= "" then
         state.last_danmaku_hint = tostring(hint_anime) .. "|" .. tostring(hint_episode or "")
+        -- Strip aggregator suffixes like "(from dandan)" / "【from xxx】" / "from dandan" before querying Bangumi
+        hint_anime = tostring(hint_anime)
+            :gsub("%s*[%(（【%[]%s*[Ff][Rr][Oo][Mm]%s+[^%)）】%]]+[%)）】%]]%s*$", "")
+            :gsub("%s+[Ff][Rr][Oo][Mm]%s+[%w_%-]+%s*$", "")
+            :gsub("^%s+", ""):gsub("%s+$", "")
     end
     run_cli({ "match", path, hint_anime or "", hint_episode or "" }, function(res)
         if req_seq ~= state.match_seq or state.current_path ~= path then return end
@@ -400,7 +448,7 @@ local function mark_current_watched(from_menu)
     end
     if not state.subject_id or not state.episode then
         state.mark_status = "error"
-        state.mark_error = not state.subject_id and "尚未关联番剧" or "未识别当前集数"
+        state.mark_error = not state.subject_id and "未关联番剧" or "未识别集数"
         show_mark_feedback(want_menu, state.mark_error)
         return
     end
@@ -526,36 +574,36 @@ local function open_search_menu(initial_query)
     end
 end
 
-local function build_mark_items(is_end_prompt)
+local function build_mark_items()
     local items = {}
     local ep_short = state.episode and ("第" .. tostring(state.episode) .. "话") or nil
 
     local title, hint, icon, active
     if state.mark_status == "loading" then
-        title = "正在请求…"
-        hint = ep_short or "同步中"
+        title = "正在同步…"
+        hint = ep_short
         icon = "spinner"
         active = true
     elseif state.mark_status == "success" then
-        title = is_end_prompt and "已标记已看" or "已标记本集已看"
-        hint = "同步成功"
+        title = "已标记已看"
+        hint = ep_short
         icon = "check_circle"
         active = true
     elseif state.mark_status == "error" then
-        title = is_end_prompt and "标记已看" or "标记本集已看"
-        hint = "请求失败"
+        title = "标记已看"
+        hint = "失败"
         icon = "error_outline"
         active = false
     elseif state.synced then
-        title = "本集已看"
-        hint = "已同步"
+        title = "已看"
+        hint = ep_short
         icon = "check_circle"
         active = true
     else
-        title = is_end_prompt and "标记已看" or "标记本集已看"
-        hint = ep_short or (state.subject_name and "未识别集数" or "未匹配")
-        icon = is_end_prompt and "check_circle" or "bookmark_add"
-        active = is_end_prompt
+        title = "标记已看"
+        hint = ep_short or (state.subject_name and "未识别集数" or "未关联")
+        icon = "bookmark_add"
+        active = false
     end
 
     table.insert(items, {
@@ -1241,19 +1289,9 @@ mp.observe_property("mouse-pos", "native", function(_, pos)
 end)
 
 local function mode_label(m)
-    if m == "auto" then return "自动同步" end
-    if m == "manual" then return "仅手动" end
-    return "片尾询问"
-end
-
-local PROMPT_TIMEOUT_PRESETS = { 3, 5, 8, 12, 15, 0 }
-
-local function timeout_label(sec)
-    if not sec or sec <= 0 then return "不自动关闭" end
-    if math.floor(sec) == sec then
-        return string.format("%d 秒", sec)
-    end
-    return string.format("%.1f 秒", sec)
+    if m == "auto" then return "自动" end
+    if m == "manual" then return "手动" end
+    return "询问"
 end
 
 open_main_menu = function(action)
@@ -1280,85 +1318,54 @@ open_main_menu = function(action)
     local items = {}
 
     if state.logged_in then
-        table.insert(items, {
-            title = tostring(state.nickname or state.username),
-            hint = "@" .. tostring(state.username),
-            icon = "person",
-            selectable = false,
-            muted = true,
-            separator = true
-        })
-    else
-        table.insert(items, {
-            title = state.login_status == "loading" and "正在验证 Token…" or "从剪贴板登录",
-            hint = state.login_status == "error" and "登录失败" or "Token",
-            icon = state.login_status == "loading" and "spinner" or "login",
-            active = true,
-            keep_open = true,
-            value = { "script-message-to", "bangumi_sync", "login-clipboard" }
-        })
-        if state.login_status == "error" and state.login_error and state.login_error ~= "" then
+        if state.current_path then
+            local mark_items = build_mark_items()
+            for _, it in ipairs(mark_items) do
+                table.insert(items, it)
+            end
             table.insert(items, {
-                title = state.login_error,
-                icon = "info_outline",
+                title = "关联番剧",
+                hint = state.subject_name or "未关联",
+                icon = "search",
+                separator = true,
+                value = { "script-message-to", "bangumi_sync", "open-search" }
+            })
+        else
+            table.insert(items, {
+                title = tostring(state.nickname or state.username),
+                hint = "@" .. tostring(state.username),
+                icon = "person",
                 selectable = false,
-                muted = true
+                muted = true,
+                separator = true
             })
         end
+    else
         table.insert(items, {
-            title = "获取 Access Token",
-            hint = "next.bgm.tv",
-            icon = "open_in_new",
-            separator = true,
-            value = { "script-message-to", "bangumi_sync", "open-token-page" }
+            title = "未登录",
+            icon = "person_outline",
+            selectable = false,
+            muted = true,
+            separator = (not state.current_path)
         })
-    end
-
-    if state.current_path then
-        local mark_items = build_mark_items(false)
-        for _, it in ipairs(mark_items) do
-            table.insert(items, it)
+        if state.current_path then
+            table.insert(items, {
+                title = "关联番剧",
+                hint = state.subject_name or "未关联",
+                icon = "search",
+                separator = true,
+                value = { "script-message-to", "bangumi_sync", "open-search" }
+            })
         end
-        table.insert(items, {
-            title = "更换番剧关联",
-            hint = state.subject_name or "未关联",
-            icon = "search",
-            separator = true,
-            value = { "script-message-to", "bangumi_sync", "open-search" }
-        })
     end
 
     table.insert(items, {
-        title = "同步模式",
-        hint = mode_label(state.mode),
-        icon = "tune",
-        keep_open = true,
-        value = { "script-message-to", "bangumi_sync", "cycle-mode" }
+        title = state.logged_in and "Bangumi 设置…" or "登录 Bangumi…",
+        hint = state.logged_in and mode_label(state.mode) or nil,
+        icon = "settings",
+        active = (not state.logged_in),
+        value = { "script-message-to", "settings_center", "open", "bangumi" }
     })
-
-    table.insert(items, {
-        title = "提示时长",
-        hint = timeout_label(state.prompt_timeout),
-        icon = "timer",
-        keep_open = true,
-        value = { "script-message-to", "bangumi_sync", "cycle-prompt-timeout" }
-    })
-
-    table.insert(items, {
-        title = "API 镜像站",
-        hint = api_host_label(state.api_base, true),
-        icon = "dns",
-        value = { "script-message-to", "bangumi_sync", "open-mirror-menu" }
-    })
-
-    if state.logged_in then
-        table.insert(items, {
-            title = "退出登录",
-            icon = "logout",
-            keep_open = true,
-            value = { "script-message-to", "bangumi_sync", "logout" }
-        })
-    end
 
     local menu = {
         type = "bgm_main_menu",
@@ -1368,105 +1375,14 @@ open_main_menu = function(action)
     mp.commandv("script-message-to", "uosc", action or "open-menu", utils.format_json(menu))
 end
 
-open_mirror_menu = function(action)
-    local is_update = (action == "update-menu")
-    if not is_update then
-        hide_end_prompt(true)
-        if get_open_menu_type() == "bgm_mirror_menu" then
-            mp.commandv("script-message-to", "uosc", "close-menu")
-            return
-        end
-    end
-
-    local is_default = (state.api_base == DEFAULT_API_BASE)
-    local items = {}
-
-    table.insert(items, {
-        title = state.api_base,
-        hint = is_default and "官方默认" or "自定义镜像",
-        icon = "public",
-        selectable = false,
-        muted = true,
-        separator = (state.mirror_status == nil),
-    })
-
-    if state.mirror_status == "testing" then
-        table.insert(items, {
-            title = state.mirror_message or "正在测试连通性…",
-            icon = "spinner",
-            selectable = false,
-            muted = true,
-            separator = true,
-        })
-    elseif state.mirror_status == "ok" then
-        table.insert(items, {
-            title = state.mirror_message or "连接正常",
-            icon = "check_circle",
-            active = true,
-            selectable = false,
-            separator = true,
-        })
-    elseif state.mirror_status == "error" then
-        table.insert(items, {
-            title = state.mirror_message or "连接失败",
-            icon = "error_outline",
-            selectable = false,
-            muted = true,
-            separator = true,
-        })
-    end
-
-    table.insert(items, {
-        title = "从剪贴板设置镜像地址",
-        hint = "粘贴并测速",
-        icon = "content_paste",
-        keep_open = true,
-        value = { "script-message-to", "bangumi_sync", "mirror-from-clipboard" }
-    })
-
-    table.insert(items, {
-        title = "测试当前地址连通性",
-        hint = state.mirror_status == "testing" and "测试中…" or "测速",
-        icon = "network_check",
-        keep_open = true,
-        value = { "script-message-to", "bangumi_sync", "test-mirror" }
-    })
-
-    table.insert(items, {
-        title = "恢复官方默认地址",
-        hint = is_default and "当前已是默认" or "api.bgm.tv",
-        icon = "restart_alt",
-        muted = is_default,
-        keep_open = true,
-        separator = true,
-        value = { "script-message-to", "bangumi_sync", "reset-mirror" }
-    })
-
-    table.insert(items, {
-        title = "返回 Bangumi 面板",
-        icon = "arrow_back",
-        value = { "script-message-to", "bangumi_sync", "open-menu" }
-    })
-
-    local menu = {
-        type = "bgm_mirror_menu",
-        title = "Bangumi API 镜像站",
-        footnote = "直接输入或 Ctrl+V 粘贴镜像地址按 Enter 保存 · 默认官方 api.bgm.tv",
-        search_style = "palette",
-        search_debounce = "submit",
-        on_search = { "script-message-to", "bangumi_sync", "set-mirror-url" },
-        items = items,
-    }
-    mp.commandv("script-message-to", "uosc", action or "open-menu", utils.format_json(menu))
-end
-
-local function test_mirror_connection(prefix_label)
+local function test_mirror_connection(prefix_label, silent_toast)
     state.mirror_seq = state.mirror_seq + 1
     local seq = state.mirror_seq
     local target = state.api_base
     state.mirror_status = "testing"
-    state.mirror_message = (prefix_label or "") .. "正在测试 " .. api_host_label(target) .. " …"
-    if not refresh_open_bgm_menu() then
+    state.mirror_message = (prefix_label or "") .. "测试中…"
+    publish_bangumi_state()
+    if not refresh_open_bgm_menu() and not silent_toast then
         mp.osd_message(state.mirror_message, 2.5)
     end
 
@@ -1474,27 +1390,28 @@ local function test_mirror_connection(prefix_label)
         if seq ~= state.mirror_seq then return end
         if res.ok then
             local ms_str = res.ms and (tostring(res.ms) .. " ms") or "OK"
-            local cap = res.auth_ok and "（读写与登录正常）" or "（支持读写同步）"
             state.mirror_status = "ok"
-            state.mirror_message = (prefix_label or "") .. "连接正常" .. cap .. " · " .. ms_str
+            state.mirror_message = (prefix_label or "") .. "连接正常 · " .. ms_str
         else
             local err = tostring(res.error or "无法访问"):gsub("[\r\n]+", " ")
             state.mirror_status = "error"
             state.mirror_message = err
             msg.warn("Bangumi 镜像测试失败 (" .. tostring(target) .. "): " .. err)
         end
-        if not refresh_open_bgm_menu() then
+        publish_bangumi_state()
+        if not refresh_open_bgm_menu() and not silent_toast then
             mp.osd_message("Bangumi：" .. state.mirror_message, 3.5)
         end
     end)
 end
 
-local function apply_mirror_url(raw_url)
+local function apply_mirror_url(raw_url, silent_toast)
     local norm = normalize_api_base(raw_url)
     if not norm then
         state.mirror_status = "error"
-        state.mirror_message = "地址格式无效，请输入正确的 http(s):// 域名"
-        if not refresh_open_bgm_menu() then
+        state.mirror_message = "地址格式无效"
+        publish_bangumi_state()
+        if not refresh_open_bgm_menu() and not silent_toast then
             mp.osd_message(state.mirror_message, 3.0)
         end
         return
@@ -1502,7 +1419,8 @@ local function apply_mirror_url(raw_url)
     local changed = (norm ~= state.api_base)
     state.api_base = norm
     save_prefs()
-    test_mirror_connection(changed and "已切换，" or "")
+    publish_bangumi_state()
+    test_mirror_connection(changed and "已保存 · " or "", silent_toast)
 
     -- Re-trigger match if current video hasn't resolved Bangumi metadata yet
     if changed and state.current_path and (not state.subject_id or not state.episode_matched) then
@@ -1532,43 +1450,52 @@ mp.register_script_message("open-end-prompt", function(test_name, test_ep)
 end)
 mp.register_script_message("open-search", function() open_search_menu() end)
 mp.register_script_message("do-search", function(query) execute_search(query) end)
-mp.register_script_message("open-mirror-menu", function() open_mirror_menu("open-menu") end)
-mp.register_script_message("set-mirror-url", function(raw_url)
+mp.register_script_message("open-mirror-menu", function()
+    hide_end_prompt(true)
+    mp.commandv("script-message-to", "settings_center", "open", "bangumi")
+end)
+mp.register_script_message("set-mirror-url", function(raw_url, silent_flag)
     local trimmed = tostring(raw_url or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local silent = (silent_flag == "silent")
     if trimmed == "" then
         state.mirror_status = nil
         state.mirror_message = nil
+        publish_bangumi_state()
         refresh_open_bgm_menu()
         return
     end
-    apply_mirror_url(trimmed)
+    apply_mirror_url(trimmed, silent)
 end)
-mp.register_script_message("mirror-from-clipboard", function()
+mp.register_script_message("mirror-from-clipboard", function(silent_flag)
+    local silent = (silent_flag == "silent")
     local text = mp.get_property("clipboard/text") or ""
     text = text:gsub("^%s+", ""):gsub("%s+$", "")
     if text == "" then
         state.mirror_status = "error"
-        state.mirror_message = "剪贴板为空，请先复制镜像站地址"
-        if not refresh_open_bgm_menu() then
+        state.mirror_message = "剪贴板为空"
+        publish_bangumi_state()
+        if not refresh_open_bgm_menu() and not silent then
             mp.osd_message(state.mirror_message, 2.5)
         end
         return
     end
-    apply_mirror_url(text)
+    apply_mirror_url(text, silent)
 end)
-mp.register_script_message("test-mirror", function()
-    test_mirror_connection("")
+mp.register_script_message("test-mirror", function(silent_flag)
+    test_mirror_connection("", silent_flag == "silent")
 end)
-mp.register_script_message("reset-mirror", function()
+mp.register_script_message("reset-mirror", function(silent_flag)
+    local silent = (silent_flag == "silent")
     if state.api_base == DEFAULT_API_BASE then
         state.mirror_status = "ok"
-        state.mirror_message = "当前已是官方默认地址"
-        if not refresh_open_bgm_menu() then
+        state.mirror_message = "已是官方地址"
+        publish_bangumi_state()
+        if not refresh_open_bgm_menu() and not silent then
             mp.osd_message(state.mirror_message, 2.0)
         end
         return
     end
-    apply_mirror_url(DEFAULT_API_BASE)
+    apply_mirror_url(DEFAULT_API_BASE, silent)
 end)
 
 mp.register_script_message("bind-subject", function(sid, sname)
@@ -1624,26 +1551,14 @@ mp.register_script_message("bind-subject", function(sid, sname)
     end
 end)
 
-mp.register_script_message("cycle-mode", function()
-    if state.mode == "prompt" then state.mode = "auto"
-    elseif state.mode == "auto" then state.mode = "manual"
-    else state.mode = "prompt" end
+mp.register_script_message("set-mode", function(new_mode)
+    if new_mode ~= "prompt" and new_mode ~= "auto" and new_mode ~= "manual" then return end
+    state.mode = new_mode
     save_prefs()
-    open_main_menu("update-menu")
-end)
-
-mp.register_script_message("cycle-prompt-timeout", function()
-    local next_val = PROMPT_TIMEOUT_PRESETS[1]
-    for i, v in ipairs(PROMPT_TIMEOUT_PRESETS) do
-        if math.abs(state.prompt_timeout - v) < 0.05 then
-            next_val = PROMPT_TIMEOUT_PRESETS[(i % #PROMPT_TIMEOUT_PRESETS) + 1]
-            break
-        end
+    publish_bangumi_state()
+    if get_open_menu_type() == "bgm_main_menu" then
+        open_main_menu("update-menu")
     end
-    state.prompt_timeout = next_val
-    state.prompt_timeout_custom = true
-    save_prefs()
-    open_main_menu("update-menu")
 end)
 
 mp.register_script_message("set-prompt-timeout", function(val)
@@ -1652,27 +1567,39 @@ mp.register_script_message("set-prompt-timeout", function(val)
     state.prompt_timeout = math.max(0, num)
     state.prompt_timeout_custom = true
     save_prefs()
+    publish_bangumi_state()
     if get_open_menu_type() == "bgm_main_menu" then
         open_main_menu("update-menu")
     end
 end)
 
-mp.register_script_message("login-clipboard", function()
+mp.register_script_message("set-remaining-sec", function(val)
+    local num = tonumber(val)
+    if not num then return end
+    state.remaining_sec = math.max(5, math.floor(num + 0.5))
+    save_prefs()
+    publish_bangumi_state()
+end)
+
+mp.register_script_message("login-clipboard", function(silent_flag)
+    local silent = (silent_flag == "silent")
     if state.login_status == "loading" then return end
     local token = mp.get_property("clipboard/text") or ""
     token = token:gsub("^%s+", ""):gsub("%s+$", "")
     if token == "" then
         state.login_status = "error"
-        state.login_error = "剪贴板为空，请先复制 Token"
-        if not refresh_open_bgm_menu() then
+        state.login_error = "剪贴板为空"
+        publish_bangumi_state()
+        if not refresh_open_bgm_menu() and not silent then
             mp.osd_message(state.login_error, 2.5)
         end
         return
     end
     state.login_status = "loading"
     state.login_error = nil
-    if not refresh_open_bgm_menu() then
-        mp.osd_message("正在验证 Token…", 2)
+    publish_bangumi_state()
+    if not refresh_open_bgm_menu() and not silent then
+        mp.osd_message("验证 Token…", 2)
     end
     run_cli({ "login", token }, function(res)
         if res.ok then
@@ -1682,13 +1609,15 @@ mp.register_script_message("login-clipboard", function()
             state.login_status = nil
             state.login_error = nil
             update_uosc_button()
-            if not refresh_open_bgm_menu() then
-                mp.osd_message("✓ 登录成功：" .. tostring(res.nickname), 2.5)
+            publish_bangumi_state()
+            if not refresh_open_bgm_menu() and not silent then
+                mp.osd_message("已登录：" .. tostring(res.nickname), 2.5)
             end
         else
             state.login_status = "error"
             state.login_error = tostring(res.error or "Token 无效"):gsub("[\r\n]+", " ")
-            if not refresh_open_bgm_menu() then
+            publish_bangumi_state()
+            if not refresh_open_bgm_menu() and not silent then
                 mp.osd_message("登录失败：" .. state.login_error, 3.5)
             end
         end
@@ -1701,22 +1630,25 @@ mp.register_script_message("open-token-page", function()
         args = { "cmd", "/c", "start", "", "https://next.bgm.tv/demo/access-token" },
         playback_only = false
     })
-    mp.osd_message("已打开页面，复制 Token 后点击「从剪贴板登录」", 3.5)
+    mp.osd_message("已打开 Token 页面", 2.5)
 end)
 
-mp.register_script_message("logout", function()
-    run_cli({ "logout" }, function()
-        state.logged_in = false
-        state.username = nil
-        state.nickname = nil
-        state.synced = false
-        state.mark_status = nil
-        state.mark_error = nil
-        update_uosc_button()
-        if not refresh_open_bgm_menu() then
-            mp.osd_message("已退出登录", 2)
-        end
-    end)
+mp.register_script_message("logout", function(silent_flag)
+    local silent = (silent_flag == "silent")
+    os.remove(AUTH_PATH)
+    state.logged_in = false
+    state.username = nil
+    state.nickname = nil
+    state.synced = false
+    state.mark_status = nil
+    state.mark_error = nil
+    state.login_status = nil
+    state.login_error = nil
+    update_uosc_button()
+    publish_bangumi_state()
+    if not refresh_open_bgm_menu() and not silent then
+        mp.osd_message("已退出登录", 2)
+    end
 end)
 
 mp.register_script_message("uosc-version", function()
@@ -1798,8 +1730,7 @@ mp.add_periodic_timer(2.0, function()
     end
 end)
 
-mp.add_key_binding("Ctrl+b", "bangumi-sync-menu", function() open_main_menu("open-menu") end)
-
 load_prefs()
+publish_bangumi_state()
 refresh_status()
 mp.add_timeout(0.8, update_uosc_button)

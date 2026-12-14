@@ -22,6 +22,8 @@ local config = {
     skip_ed = true,
     skip_preview = false,
     ed_next_episode = false, -- true: 片尾最后一章直接切下一集；false: 跳至结尾以便触发 Bangumi 同步
+    custom_op_names = "",
+    custom_ed_names = "",
 }
 
 local runtime = {
@@ -72,6 +74,8 @@ local function load_config()
     if type(parsed.skip_ed) == "boolean" then config.skip_ed = parsed.skip_ed end
     if type(parsed.skip_preview) == "boolean" then config.skip_preview = parsed.skip_preview end
     if type(parsed.ed_next_episode) == "boolean" then config.ed_next_episode = parsed.ed_next_episode end
+    if type(parsed.custom_op_names) == "string" then config.custom_op_names = parsed.custom_op_names end
+    if type(parsed.custom_ed_names) == "string" then config.custom_ed_names = parsed.custom_ed_names end
 end
 
 local function save_config()
@@ -88,15 +92,56 @@ local function fmt_time(sec)
     return string.format("%02d:%02d", m, s)
 end
 
+local function parse_custom_names(raw)
+    local out, seen = {}, {}
+    local s = tostring(raw or "")
+    s = s:gsub("，", ","):gsub("、", ","):gsub("；", ","):gsub(";", ","):gsub("[\r\n]+", ",")
+    for part in s:gmatch("[^,]+") do
+        local kw = part:gsub("^%s+", ""):gsub("%s+$", "")
+        if kw ~= "" then
+            local key = kw:lower()
+            if not seen[key] then
+                seen[key] = true
+                out[#out + 1] = kw
+            end
+        end
+    end
+    return out
+end
+
+local function normalize_custom_names(raw)
+    return table.concat(parse_custom_names(raw), ", ")
+end
+
+local function matches_custom_names(low, raw)
+    if not raw or raw == "" then return false end
+    for _, kw in ipairs(parse_custom_names(raw)) do
+        if low:find(kw:lower(), 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
 local function classify_chapter(title, start_t, end_t, duration)
     if not title or title == "" then return nil end
     local seg_dur = end_t - start_t
-    -- OP/ED chapters are typically 15s ~ 240s; guard against mis-tagged full episodes
-    if seg_dur < 15 or seg_dur > 240 then return nil end
-    if duration > 0 and seg_dur > duration * 0.45 then return nil end
-
     local trimmed = title:gsub("^%s+", ""):gsub("%s+$", "")
     local low = trimmed:lower()
+
+    -- Custom OP / ED chapter names take priority (guard against skipping full episode)
+    if seg_dur >= 5 and (duration <= 0 or seg_dur <= duration * 0.50) then
+        if matches_custom_names(low, config.custom_op_names) then
+            return "op", "片头"
+        end
+        if matches_custom_names(low, config.custom_ed_names) then
+            return "ed", "片尾"
+        end
+    end
+
+    -- Built-in OP/ED chapters are typically 15s ~ 240s; guard against mis-tagged full episodes
+    if seg_dur < 15 or seg_dur > 240 then return nil end
+    if duration > 0 and seg_dur > duration * 0.45 then return nil end
 
     -- Check Preview / Next Episode first
     local is_preview =
@@ -128,7 +173,7 @@ local function classify_chapter(title, start_t, end_t, duration)
         or trimmed:find("オープニング", 1, true)
     if is_op then
         if duration <= 0 or start_t <= duration * 0.55 then
-            return "op", "片头 (OP)"
+            return "op", "片头"
         end
     end
 
@@ -148,7 +193,7 @@ local function classify_chapter(title, start_t, end_t, duration)
         or trimmed:find("エンディング", 1, true)
     if is_ed then
         if duration <= 0 or start_t >= duration * 0.40 then
-            return "ed", "片尾 (ED)"
+            return "ed", "片尾"
         end
     end
 
@@ -163,35 +208,9 @@ local function is_kind_enabled(kind)
 end
 
 local function mode_label(m)
-    if m == "auto" then return "自动跳过" end
+    if m == "auto" then return "自动" end
     if m == "off" then return "关闭" end
-    return "提示询问"
-end
-
-local function update_uosc_button()
-    local active = false
-    local badge = nil
-    local tooltip = "跳过 OP/ED · " .. mode_label(config.mode)
-
-    if runtime.active_chap and runtime.prompt_visible then
-        active = true
-        badge = runtime.active_chap.kind == "op" and "OP" or (runtime.active_chap.kind == "ed" and "ED" or "预告")
-        tooltip = "按 S 跳过" .. runtime.active_chap.label
-    elseif config.mode == "auto" then
-        active = true
-        badge = "AUTO"
-    elseif config.mode == "prompt" and #runtime.detected_list > 0 then
-        badge = tostring(#runtime.detected_list)
-        tooltip = string.format("跳过 OP/ED · %d 段", #runtime.detected_list)
-    end
-
-    mp.commandv("script-message-to", "uosc", "set-button", "chapter_skip", utils.format_json({
-        icon = config.mode == "off" and "skip_next" or "fast_forward",
-        active = active,
-        badge = badge,
-        tooltip = tooltip,
-        command = "script-message-to chapter_skip open-menu",
-    }))
+    return "询问"
 end
 
 local function unbind_click()
@@ -230,7 +249,6 @@ local function hide_prompt(instant)
     if instant or runtime.prompt_opacity <= 0.05 then
         runtime.prompt_opacity = 0
         clear_overlay()
-        update_uosc_button()
         return
     end
     -- Smooth fade-out
@@ -245,7 +263,6 @@ local function hide_prompt(instant)
             runtime.fade_timer = nil
             runtime.prompt_opacity = 0
             clear_overlay()
-            update_uosc_button()
         else
             -- redraw fading
             local _ = render_prompt and render_prompt()
@@ -404,11 +421,10 @@ local function perform_skip(chap, is_auto)
             label = chap.label,
             expire = mp.get_time() + 6.0,
         }
-        mp.osd_message("已跳过" .. chap.label .. "（Alt+BS 撤销）", 2.5)
+        mp.osd_message("已跳过" .. chap.label .. " · Alt+BS 撤销", 2.5)
     else
         mp.osd_message("已跳过" .. chap.label, 1.5)
     end
-    update_uosc_button()
     return true
 end
 
@@ -496,8 +512,6 @@ local function show_prompt(chap)
             hide_prompt(false)
         end
     end)
-
-    update_uosc_button()
 end
 
 local function rebuild_chapters()
@@ -506,7 +520,6 @@ local function rebuild_chapters()
     local raw_list = mp.get_property_native("chapter-list") or {}
     local duration = mp.get_property_number("duration", 0)
     if #raw_list == 0 then
-        update_uosc_button()
         return
     end
 
@@ -533,11 +546,10 @@ local function rebuild_chapters()
     if #runtime.detected_list > 0 then
         local parts = {}
         for _, rec in ipairs(runtime.detected_list) do
-            table.insert(parts, string.format("%s (%s–%s)", rec.label, fmt_time(rec.start_t), fmt_time(rec.end_t)))
+            table.insert(parts, string.format("%s %s–%s", rec.label, fmt_time(rec.start_t), fmt_time(rec.end_t)))
         end
-        msg.info("已识别章节标注: " .. table.concat(parts, ", "))
+        msg.info("已识别章节: " .. table.concat(parts, ", "))
     end
-    update_uosc_button()
 end
 
 local function check_current_chapter()
@@ -550,7 +562,6 @@ local function check_current_chapter()
     if not rec or not is_kind_enabled(rec.kind) then
         if runtime.prompt_visible then hide_prompt(false) end
         runtime.active_chap = nil
-        update_uosc_button()
         return
     end
 
@@ -573,141 +584,79 @@ local function check_current_chapter()
     end
 end
 
-local function open_settings_menu(action)
-    local items = {}
-
-    -- Detected summary banner
-    if #runtime.detected_list > 0 then
-        local parts = {}
-        for _, rec in ipairs(runtime.detected_list) do
-            table.insert(parts, string.format("%s %s–%s", rec.label, fmt_time(rec.start_t), fmt_time(rec.end_t)))
-        end
-        table.insert(items, {
-            title = "已识别：" .. table.concat(parts, " · "),
-            icon = "verified",
-            selectable = false,
-            muted = true,
-            separator = true,
-        })
-    else
-        table.insert(items, {
-            title = "未检测到 OP / ED 章节",
-            icon = "info_outline",
-            selectable = false,
-            muted = true,
-            separator = true,
-        })
-    end
-
-    -- Immediate skip action if currently inside an OP/ED chapter
-    local cur_idx = mp.get_property_number("chapter", -1)
-    local cur_rec = runtime.chapters[cur_idx]
-    if cur_rec then
-        table.insert(items, {
-            title = "跳过" .. cur_rec.label,
-            hint = "S",
-            icon = "fast_forward",
-            active = true,
-            separator = true,
-            value = { "script-message-to", "chapter_skip", "skip-now" },
-        })
-    end
-
-    -- Mode selection
-    local modes = {
-        { id = "prompt", title = "提示询问" },
-        { id = "auto",   title = "自动跳过" },
-        { id = "off",    title = "关闭" },
-    }
-    for i, m in ipairs(modes) do
-        local is_cur = (config.mode == m.id)
-        table.insert(items, {
-            title = m.title,
-            icon = is_cur and "radio_button_checked" or "radio_button_unchecked",
-            active = is_cur,
-            keep_open = true,
-            separator = (i == #modes),
-            value = { "script-message-to", "chapter_skip", "set-mode", m.id },
-        })
-    end
-
-    -- Granular toggles
-    local toggles = {
-        { key = "skip_op",         title = "跳过片头 (OP)",  val = config.skip_op },
-        { key = "skip_ed",         title = "跳过片尾 (ED)",  val = config.skip_ed },
-        { key = "skip_preview",    title = "跳过预告",       val = config.skip_preview },
-        { key = "ed_next_episode", title = "片尾切下一集",    val = config.ed_next_episode },
-    }
-    for _, t in ipairs(toggles) do
-        table.insert(items, {
-            title = t.title,
-            hint = t.val and "开" or "关",
-            icon = t.val and "check_box" or "check_box_outline_blank",
-            active = t.val,
-            keep_open = true,
-            value = { "script-message-to", "chapter_skip", "toggle", t.key },
-        })
-    end
-
-    local menu = {
-        type = "chapter_skip_menu",
-        title = "跳过 OP / ED",
-        search_style = "disabled",
-        items = items,
-    }
-    mp.commandv("script-message-to", "uosc", action or "open-menu", utils.format_json(menu))
-end
-
 local function skip_now_command()
     local cur_idx = mp.get_property_number("chapter", -1)
     local rec = runtime.chapters[cur_idx] or runtime.active_chap
     if rec then
         perform_skip(rec, false)
     else
-        mp.osd_message("当前不在标注的 OP / ED 章节中", 1.8)
+        mp.osd_message("当前非片头/片尾", 1.8)
     end
 end
 
 local function undo_auto_skip()
     if runtime.undo_info and mp.get_time() <= runtime.undo_info.expire then
         local t = runtime.undo_info.from_time
-        local lbl = runtime.undo_info.label
         runtime.undo_info = nil
         mp.commandv("seek", tostring(t), "absolute+exact")
-        mp.osd_message("↩ 已退回到" .. lbl .. "起点", 2.0)
+        mp.osd_message("已撤销跳过", 2.0)
     end
+end
+
+local function publish_state()
+    mp.set_property_native("user-data/porcelain/chapter-skip-state", {
+        mode = config.mode,
+        skip_op = config.skip_op == true,
+        skip_ed = config.skip_ed == true,
+        skip_preview = config.skip_preview == true,
+        ed_next_episode = config.ed_next_episode == true,
+        custom_op_names = config.custom_op_names or "",
+        custom_ed_names = config.custom_ed_names or "",
+    })
 end
 
 -- Script messages
 mp.register_script_message("open-menu", function()
-    if mp.get_property_native("user-data/uosc/menu/type") == "chapter_skip_menu" then
-        mp.commandv("script-message-to", "uosc", "close-menu")
-        return
-    end
-    open_settings_menu("open-menu")
+    mp.commandv("script-message-to", "settings_center", "open", "skip")
 end)
 mp.register_script_message("skip-now", skip_now_command)
 mp.register_script_message("undo-skip", undo_auto_skip)
 
-mp.register_script_message("set-mode", function(new_mode)
+mp.register_script_message("set-mode", function(new_mode, silent_flag)
     if new_mode ~= "prompt" and new_mode ~= "auto" and new_mode ~= "off" then return end
     config.mode = new_mode
     save_config()
+    publish_state()
     if new_mode == "off" then hide_prompt(true) end
-    update_uosc_button()
-    open_settings_menu("update-menu")
-    mp.osd_message("OP/ED 跳过模式：" .. mode_label(new_mode), 1.8)
+    if silent_flag ~= "silent" then
+        mp.osd_message("跳过模式：" .. mode_label(new_mode), 1.8)
+    end
 end)
 
 mp.register_script_message("toggle", function(key)
     if type(config[key]) ~= "boolean" then return end
     config[key] = not config[key]
     save_config()
-    update_uosc_button()
-    open_settings_menu("update-menu")
+    publish_state()
 end)
 
-mp.register_script_message("uosc-version", update_uosc_button)
+mp.register_script_message("set-custom-names", function(kind, raw, silent_flag)
+    if kind ~= "op" and kind ~= "ed" then return end
+    local cleaned = normalize_custom_names(raw)
+    if kind == "op" then
+        config.custom_op_names = cleaned
+    else
+        config.custom_ed_names = cleaned
+    end
+    save_config()
+    runtime.handled = {}
+    rebuild_chapters()
+    check_current_chapter()
+    publish_state()
+    if silent_flag ~= "silent" then
+        mp.osd_message((kind == "op" and "片头" or "片尾") .. "章节名已保存", 1.8)
+    end
+end)
 
 -- Observers & events
 mp.observe_property("osd-width", "number", function(_, v)
@@ -756,9 +705,8 @@ mp.register_event("end-file", function()
     runtime.handled = {}
     runtime.active_chap = nil
     hide_prompt(true)
-    update_uosc_button()
 end)
 
 -- Init
 load_config()
-mp.add_timeout(0.7, update_uosc_button)
+publish_state()

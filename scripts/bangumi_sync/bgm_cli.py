@@ -46,11 +46,12 @@ def normalize_api_base(raw):
 
 
 def load_api_base(cfg_dir):
-    pref = load_json(os.path.join(cfg_dir, "_cache", "bangumi-sync-pref.json"), {})
-    if isinstance(pref, dict):
-        norm = normalize_api_base(pref.get("api_base"))
-        if norm:
-            return norm
+    for rel in ("saved-bangumi-prefs.json", os.path.join("_cache", "bangumi-sync-pref.json")):
+        pref = load_json(os.path.join(cfg_dir, rel), {})
+        if isinstance(pref, dict):
+            norm = normalize_api_base(pref.get("api_base"))
+            if norm:
+                return norm
     return DEFAULT_API_BASE
 
 
@@ -142,20 +143,20 @@ def format_api_error(status, payload):
     if status == 0:
         low = detail.lower()
         if "timed out" in low or "timeout" in low:
-            return "网络请求超时，请检查网络、代理或切换镜像站"
+            return "请求超时"
         if "ssl" in low or "certificate" in low:
-            return f"TLS/证书校验失败：{detail}" if detail else "TLS/证书校验失败"
+            return f"证书校验失败：{detail}" if detail else "证书校验失败"
         if "getaddrinfo" in low or "name or service not known" in low:
-            return "无法解析服务器域名，请检查网络或镜像地址"
-        return f"网络连接失败：{detail}" if detail else "网络请求失败，请检查网络或代理"
+            return "无法解析域名"
+        return f"连接失败：{detail}" if detail else "请求失败"
     if status == 401:
-        return "Token 无效或已过期，请重新登录"
+        return "Token 无效 HTTP 401"
     if status == 405:
-        return "当前镜像站不支持写入同步（HTTP 405 Method Not Allowed）"
+        return "不支持写入 HTTP 405"
     if status == 403:
-        return f"访问被拒绝（HTTP 403：{detail}）" if detail else "访问被拒绝（HTTP 403，可能被镜像站或防火墙拦截）"
+        return "访问被拒绝 HTTP 403"
     if status in (301, 302, 303, 307, 308):
-        return detail or f"服务器返回重定向（HTTP {status}），请填写最终镜像地址"
+        return detail or f"请求被重定向 HTTP {status}"
     return detail or f"HTTP {status}"
 
 
@@ -294,6 +295,12 @@ def parse_hint_episode(hint_episode):
         ep_num = int(val) if val.is_integer() else val
         ep_title = (m.group(2) or "").strip()
         return ep_num, ep_title
+    m2 = re.match(r"^(?:EP?|#)?\s*(\d{1,3}(?:\.5)?)(?:[\s:：\-—–·|]+(.*))?$", raw, flags=re.I)
+    if m2:
+        val = float(m2.group(1))
+        ep_num = int(val) if val.is_integer() else val
+        ep_title = (m2.group(2) or "").strip()
+        return ep_num, ep_title
     return None, raw
 
 
@@ -342,6 +349,39 @@ def parse_file_meta(filepath, hint_anime=""):
 
     if not title:
         title = clean(base)
+
+    # Fallback: trailing space-separated episode number after stripping release/tech tags
+    # e.g. "[Beatrice-Raws] Tengen Toppa Gurren Lagann 02 [BDRip 1920x1080 HEVC FLAC]"
+    if episode is None and title:
+        m_tail = re.match(r"^(?P<t>.+?)\s+(?P<e>\d{1,3}(?:\.5)?)(?:v\d+)?$", title, flags=re.I)
+        if m_tail:
+            cand_t = m_tail.group("t").strip(" -_")
+            cand_e_str = m_tail.group("e")
+            clean_folder = clean(folder) if folder else ""
+            bad_prefix = bool(re.search(
+                r"(?:^|\s)(?:Season|Part|Cour|Vol\.?|Volume|Movie|OVA|OAD|SP|Special|第)$",
+                cand_t,
+                flags=re.I,
+            ))
+            # Avoid mistaking numbers that are part of the anime title (e.g. "Mob Psycho 100", "Steins;Gate 0")
+            in_folder_title = bool(clean_folder and re.search(rf"(?:^|\s){re.escape(cand_e_str)}$", clean_folder))
+            is_single_zero = (cand_e_str == "0")
+            is_single_digit = (len(cand_e_str) == 1)
+            folder_confirms = bool(clean_folder and clean_folder.lower() == cand_t.lower())
+            if (
+                len(cand_t) >= 2
+                and not bad_prefix
+                and not in_folder_title
+                and not is_single_zero
+                and (not is_single_digit or folder_confirms)
+            ):
+                try:
+                    ev = float(cand_e_str)
+                    episode = int(ev) if ev.is_integer() else ev
+                    title = cand_t
+                except Exception:
+                    pass
+
     if (not title or len(title) < 2) and folder:
         title = clean(folder)
 
@@ -1067,7 +1107,7 @@ def cmd_test(cfg_dir, target_url=None):
     if target_url is not None and str(target_url).strip() != "":
         base = normalize_api_base(target_url)
         if not base:
-            out_json({"ok": False, "error": "地址格式无效，请输入正确的 http(s):// 域名"})
+            out_json({"ok": False, "error": "地址格式无效"})
             return
     else:
         base = API_BASE
@@ -1091,12 +1131,12 @@ def cmd_test(cfg_dir, target_url=None):
                     "ms": l_ms,
                     "mode": "legacy",
                     "write_ok": False,
-                    "error": f"仅旧版只读接口可用（v0 返回 {format_api_error(status, data)}），当前无法写入同步",
+                    "error": f"仅只读可用，无法写入同步 · {format_api_error(status, data)}",
                 })
                 return
 
         if 200 <= status < 300:
-            err_msg = "目标地址未返回有效的 Bangumi API 数据"
+            err_msg = "接口返回异常"
         else:
             err_msg = format_api_error(status, data)
         out_json({"ok": False, "url": base, "ms": elapsed_ms, "error": err_msg})
@@ -1110,7 +1150,7 @@ def cmd_test(cfg_dir, target_url=None):
                 "ok": False,
                 "url": base,
                 "ms": elapsed_ms,
-                "error": "只读接口正常，但 Token 无效或被镜像站剥离（HTTP 401）",
+                "error": "Token 无效 HTTP 401",
             })
             return
         if me_status < 200 or me_status >= 300 or not isinstance(me_data, dict) or not me_data.get("username"):
@@ -1118,7 +1158,7 @@ def cmd_test(cfg_dir, target_url=None):
                 "ok": False,
                 "url": base,
                 "ms": elapsed_ms,
-                "error": f"只读接口正常，但登录态检测失败（{format_api_error(me_status, me_data)}）",
+                "error": f"登录验证失败 · {format_api_error(me_status, me_data)}",
             })
             return
 
@@ -1141,13 +1181,13 @@ def cmd_test(cfg_dir, target_url=None):
 
     if not write_ok:
         if w_status == 405:
-            w_err = "只读接口正常，但该站点禁止 PUT 写入，无法同步进度（HTTP 405）"
+            w_err = "不支持写入 HTTP 405"
         elif w_status == 401 and token:
-            w_err = "只读接口正常，但写入接口鉴权失败（HTTP 401）"
+            w_err = "写入鉴权失败 HTTP 401"
         elif w_status == 403:
-            w_err = "只读接口正常，但写入请求被拒绝（HTTP 403）"
+            w_err = "写入被拒绝 HTTP 403"
         else:
-            w_err = f"只读接口正常，但写入同步接口异常（{format_api_error(w_status, w_data)}）"
+            w_err = f"写入异常 · {format_api_error(w_status, w_data)}"
         out_json({
             "ok": False,
             "url": base,
